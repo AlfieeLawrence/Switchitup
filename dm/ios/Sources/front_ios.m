@@ -10,6 +10,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
+#import <GameController/GameController.h>
 #include <errno.h>
 #include <stdatomic.h>   // g_screen_hz: read on the main thread, used from the render thread (front_screen_max_fps)
 #include <unistd.h>
@@ -451,8 +452,79 @@ static UILabel *front_ios_fps_label(void) {
     return l;
 }
 
-// Progress screen of the prepare step (front.h front_progress): a dark view over the game's view and the pad, the title, a bar and a count, centered; UIKit views, so it draws while the game's thread waits
+// Progress screen of the prepare step (front.h front_progress): offers Wait (Recommended) or Play Now
+// (build cache gently in background) with both touch and controller support. Detaches its controller timer
+// immediately when dismissed so gameplay has zero overhead.
 static UIView *g_prog; static UILabel *g_prog_count; static UIProgressView *g_prog_bar; static UILabel *g_prog_title;
+static UILabel *g_prog_hint; static UIButton *g_prog_wait_btn; static UIButton *g_prog_play_btn;
+static int g_prog_focus = 0;   // 0 = Wait (Recommended), 1 = Play Now
+static NSTimer *g_prog_pad_timer = nil;
+static BOOL g_prog_prev_left = NO, g_prog_prev_right = NO, g_prog_prev_a = NO, g_prog_prev_x = NO;
+
+static void front_progress_style_buttons(void) {
+    if (!g_prog_wait_btn || !g_prog_play_btn) return;
+    UIColor *cyan = [UIColor colorWithRed:0.0 green:0.76 blue:0.89 alpha:1.0];
+    g_prog_wait_btn.backgroundColor = (g_prog_focus == 0) ? cyan : [UIColor colorWithWhite:0.18 alpha:1.0];
+    g_prog_wait_btn.layer.borderWidth = (g_prog_focus == 0) ? 2.5 : 1.0;
+    g_prog_wait_btn.layer.borderColor = ((g_prog_focus == 0) ? UIColor.whiteColor : [UIColor colorWithWhite:0.35 alpha:1.0]).CGColor;
+    g_prog_play_btn.backgroundColor = (g_prog_focus == 1) ? cyan : [UIColor colorWithWhite:0.18 alpha:1.0];
+    g_prog_play_btn.layer.borderWidth = (g_prog_focus == 1) ? 2.5 : 1.0;
+    g_prog_play_btn.layer.borderColor = ((g_prog_focus == 1) ? UIColor.whiteColor : [UIColor colorWithWhite:0.35 alpha:1.0]).CGColor;
+}
+
+static void front_progress_dismiss(void) {
+    [g_prog_pad_timer invalidate]; g_prog_pad_timer = nil;
+    [g_prog removeFromSuperview];
+    g_prog = nil; g_prog_count = nil; g_prog_bar = nil; g_prog_title = nil;
+    g_prog_hint = nil; g_prog_wait_btn = nil; g_prog_play_btn = nil;
+}
+
+static void front_progress_trigger_play_now(void) {
+    dm_pso_prepare_defer_to_bg();
+    front_progress_dismiss();
+}
+
+@interface SwitchitupProgActions : NSObject
++ (void)onWait:(id)sender;
++ (void)onPlayNow:(id)sender;
+@end
+@implementation SwitchitupProgActions
++ (void)onWait:(id)sender {
+    (void)sender;
+    g_prog_focus = 0;
+    front_progress_style_buttons();
+    if (g_prog_hint) g_prog_hint.text = @"Waiting for preparation to finish for smoothest gameplay…";
+}
++ (void)onPlayNow:(id)sender {
+    (void)sender;
+    front_progress_trigger_play_now();
+}
+@end
+
+static void front_progress_poll_controllers(void) {
+    BOOL left = NO, right = NO, confirm = NO, playShortcut = NO;
+    for (GCController *c in GCController.controllers) {
+        GCExtendedGamepad *g = c.extendedGamepad;
+        if (!g) continue;
+        NSString *cat = c.productCategory.lowercaseString ?: @"";
+        BOOL isNintendo = [cat containsString:@"joy-con"] || [cat containsString:@"pro controller"] || [cat containsString:@"nintendo"];
+        if (g.dpad.left.pressed || g.leftThumbstick.xAxis.value < -0.55f) left = YES;
+        if (g.dpad.right.pressed || g.leftThumbstick.xAxis.value > 0.55f) right = YES;
+        GCControllerButtonInput *aBtn = isNintendo ? g.buttonA : g.buttonB;
+        GCControllerButtonInput *xBtn = isNintendo ? g.buttonX : g.buttonY;
+        if (aBtn.pressed) confirm = YES;
+        if (xBtn.pressed) playShortcut = YES;
+    }
+    if (left && !g_prog_prev_left) { g_prog_focus = 0; front_progress_style_buttons(); }
+    if (right && !g_prog_prev_right) { g_prog_focus = 1; front_progress_style_buttons(); }
+    if (playShortcut && !g_prog_prev_x) { front_progress_trigger_play_now(); return; }
+    if (confirm && !g_prog_prev_a) {
+        if (g_prog_focus == 1) { front_progress_trigger_play_now(); return; }
+        else if (g_prog_hint) g_prog_hint.text = @"Waiting for preparation to finish for smoothest gameplay…";
+    }
+    g_prog_prev_left = left; g_prog_prev_right = right; g_prog_prev_a = confirm; g_prog_prev_x = playShortcut;
+}
+
 void (*front_progress_hook)(const char *title, long done, long total);
 void front_progress(const char *title, long done, long total) {
     if (!g_layer) return;
@@ -460,20 +532,53 @@ void front_progress(const char *title, long done, long total) {
     void (*hook)(const char *, long, long) = front_progress_hook;
     if (hook) { dispatch_async(dispatch_get_main_queue(), ^{ hook(tt.UTF8String, done, total); }); return; }   // the host app draws it (front.h)
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!tt) { [g_prog removeFromSuperview]; g_prog = nil; return; }
+        if (!tt) { front_progress_dismiss(); return; }
         if (!g_prog) {
             UIView *root = g_root.view; if (!root) return;
+            g_prog_focus = 0;
+            g_prog_prev_left = g_prog_prev_right = g_prog_prev_a = g_prog_prev_x = NO;
             g_prog = [[UIView alloc] initWithFrame:root.bounds]; g_prog.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-            g_prog.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.94];
-            UIView *box = [[UIView alloc] initWithFrame:CGRectMake(floor((root.bounds.size.width - 320) / 2), floor((root.bounds.size.height - 96) / 2), 320, 96)];
+            g_prog.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.95];
+            CGFloat bw = MIN(460.0, root.bounds.size.width - 40.0), bh = 212.0;
+            UIView *box = [[UIView alloc] initWithFrame:CGRectMake(floor((root.bounds.size.width - bw) / 2), floor((root.bounds.size.height - bh) / 2), bw, bh)];
             box.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
-            g_prog_title = [[UILabel alloc] initWithFrame:CGRectMake(0, 4, 320, 30)]; g_prog_title.textAlignment = NSTextAlignmentCenter; g_prog_title.textColor = UIColor.whiteColor;
-            g_prog_title.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
-            g_prog_bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault]; g_prog_bar.frame = CGRectMake(20, 48, 280, 4);
-            g_prog_count = [[UILabel alloc] initWithFrame:CGRectMake(0, 64, 320, 22)]; g_prog_count.textAlignment = NSTextAlignmentCenter;
-            g_prog_count.textColor = [UIColor colorWithWhite:0.72 alpha:1]; g_prog_count.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
-            [box addSubview:g_prog_title]; [box addSubview:g_prog_bar]; [box addSubview:g_prog_count]; [g_prog addSubview:box];
+            box.backgroundColor = [UIColor colorWithWhite:0.11 alpha:0.98];
+            box.layer.cornerRadius = 22;
+            box.layer.borderWidth = 1;
+            box.layer.borderColor = [UIColor colorWithWhite:0.25 alpha:1.0].CGColor;
+            g_prog_title = [[UILabel alloc] initWithFrame:CGRectMake(20, 18, bw - 40, 28)]; g_prog_title.textAlignment = NSTextAlignmentCenter; g_prog_title.textColor = UIColor.whiteColor;
+            g_prog_title.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+            g_prog_bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault]; g_prog_bar.frame = CGRectMake(28, 58, bw - 56, 6);
+            g_prog_bar.tintColor = [UIColor colorWithRed:0.0 green:0.76 blue:0.89 alpha:1.0];
+            g_prog_count = [[UILabel alloc] initWithFrame:CGRectMake(20, 72, bw - 40, 20)]; g_prog_count.textAlignment = NSTextAlignmentCenter;
+            g_prog_count.textColor = [UIColor colorWithWhite:0.78 alpha:1]; g_prog_count.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightMedium];
+            g_prog_hint = [[UILabel alloc] initWithFrame:CGRectMake(20, 98, bw - 40, 38)]; g_prog_hint.textAlignment = NSTextAlignmentCenter;
+            g_prog_hint.numberOfLines = 2; g_prog_hint.textColor = [UIColor colorWithWhite:0.72 alpha:1]; g_prog_hint.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+            g_prog_hint.text = @"First launch only. Wait for smoothest play, or play now while the cache builds gently in the background.";
+            CGFloat btnW = floor((bw - 56) / 2.0);
+            g_prog_wait_btn = [UIButton buttonWithType:UIButtonTypeSystem];
+            g_prog_wait_btn.frame = CGRectMake(20, 148, btnW, 44);
+            g_prog_wait_btn.layer.cornerRadius = 14;
+            [g_prog_wait_btn setTitle:@"Wait (Recommended)" forState:UIControlStateNormal];
+            [g_prog_wait_btn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+            g_prog_wait_btn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+            [g_prog_wait_btn addTarget:SwitchitupProgActions.class action:@selector(onWait:) forControlEvents:UIControlEventTouchUpInside];
+            g_prog_play_btn = [UIButton buttonWithType:UIButtonTypeSystem];
+            g_prog_play_btn.frame = CGRectMake(36 + btnW, 148, btnW, 44);
+            g_prog_play_btn.layer.cornerRadius = 14;
+            [g_prog_play_btn setTitle:@"Play Now (X)" forState:UIControlStateNormal];
+            [g_prog_play_btn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+            g_prog_play_btn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+            [g_prog_play_btn addTarget:SwitchitupProgActions.class action:@selector(onPlayNow:) forControlEvents:UIControlEventTouchUpInside];
+            front_progress_style_buttons();
+            [box addSubview:g_prog_title]; [box addSubview:g_prog_bar]; [box addSubview:g_prog_count];
+            [box addSubview:g_prog_hint]; [box addSubview:g_prog_wait_btn]; [box addSubview:g_prog_play_btn];
+            [g_prog addSubview:box];
             [root addSubview:g_prog];
+            g_prog_pad_timer = [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *t) {
+                (void)t;
+                front_progress_poll_controllers();
+            }];
         }
         g_prog_title.text = tt; g_prog_bar.progress = total > 0 ? (float)done / (float)total : 0;
         g_prog_count.text = [NSString stringWithFormat:@"%@ of %@", [NSNumberFormatter localizedStringFromNumber:@(done) numberStyle:NSNumberFormatterDecimalStyle],

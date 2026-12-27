@@ -2053,6 +2053,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     return RES_OK;
 }
 // sz bytes of fd at pos into the guest's buf (prepared by the caller); *got_out: how many came before the end of the file
+extern void sw_notify_external_io_error(int err_no) __attribute__((weak));
 static Result read_at(int fd, int64_t pos, void *buf, size_t sz, size_t *got_out, int *reprep) {
     size_t got = 0;
     while (got < sz) {
@@ -2069,6 +2070,9 @@ static Result read_at(int fd, int64_t pos, void *buf, size_t sz, size_t *got_out
                 kern_return_t kr = vm_region_64(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&vi, &cnt, &obj);
                 LOG("[RED] fs ReadFile into %p+%#zx failed at +%#zx (EFAULT): VM region %#lx+%#lx protection %d%s", buf, sz, got, (unsigned long)ra, (unsigned long)rs, kr == KERN_SUCCESS ? vi.protection : -1, kr == KERN_SUCCESS ? "" : " (none)");
                 errno = e; }
+            if (sw_notify_external_io_error && (errno == EIO || errno == ENXIO || errno == ENODEV || errno == ESTALE || errno == EBADF)) {
+                sw_notify_external_io_error(errno);
+            }
             return err_res("pread", "fd"); }
         if (r == 0) break;
         got += r;

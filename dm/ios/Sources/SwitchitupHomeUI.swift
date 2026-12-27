@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
 enum SwitchScreen: Equatable {
     case home
     case game(SwitchGamePackage)
-    case settings(titleID: String, category: SwitchSettingsCategory)
+    case settings(titleID: String, category: SwitchSettingsCategory, returnToGame: SwitchGamePackage?)
     case amiibo
     case controllers
 }
@@ -40,7 +40,21 @@ struct SwitchitupRootView: View {
     @State private var focusedDockIdx: Int = -1   // -1 = carousel focused, 0..5 = dock focused
     @State private var memUsedBytes: UInt64 = 0
     @State private var memAvailBytes: UInt64 = 0
+    @State private var showImportChoice = false
     @State private var pickingPackageFolder = false
+    @State private var pickingExternalPackageFolder = false
+    @State private var reconnectTargetTitleID: String? = nil
+    @State private var pickingReconnectFolder = false
+    @State private var moveTargetPkg: SwitchGamePackage? = nil
+    @State private var pickingMoveDestination = false
+    @State private var confirmTitle: String = ""
+    @State private var confirmMessage: String = ""
+    @State private var confirmActionLabel: String = "Confirm"
+    @State private var confirmDestructive: Bool = false
+    @State private var confirmOnAccept: (() -> Void)? = nil
+    @State private var showConfirmDialog: Bool = false
+    @State private var gameDetailFocusIdx: Int = 0
+    @State private var gameDetailScrollTick: Int = 0
     @AppStorage("sw.ui.theme") private var themeMode: String = "light"
     @State private var pickingAmiiboBin = false
     @State private var pickingSavesFolder = false
@@ -59,8 +73,13 @@ struct SwitchitupRootView: View {
     @State private var kbdOnDone: ((String) -> Void)? = nil
     @State private var showMenuKeyboard: Bool = false
 
+    private var anyFolderPickerOpen: Bool {
+        pickingPackageFolder || pickingExternalPackageFolder || pickingReconnectFolder || pickingMoveDestination
+    }
+
     private var hasModalOverlay: Bool {
         showPowerMenu || userPickerPkg != nil || editingPadStyle != nil || showMenuKeyboard
+            || showImportChoice || showConfirmDialog || library.moveProgress.active
     }
 
     private var activeSuspendedTitleID: String? {
@@ -80,8 +99,8 @@ struct SwitchitupRootView: View {
                         homeCarouselView
                     case .game(let pkg):
                         gameDetailView(pkg)
-                    case .settings(let tid, let cat):
-                        settingsAppView(initialTitleID: tid, initialCategory: cat)
+                    case .settings(let tid, let cat, let retPkg):
+                        settingsAppView(initialTitleID: tid, initialCategory: cat, returnToGame: retPkg)
                     case .amiibo:
                         amiiboAppView
                     case .controllers:
@@ -142,6 +161,44 @@ struct SwitchitupRootView: View {
                 )
                 .transition(.opacity)
             }
+            if showImportChoice {
+                SwitchImportChoiceOverlay(
+                    pad: pad,
+                    onCancel: { showImportChoice = false },
+                    onAddExternal: {
+                        showImportChoice = false
+                        pickingExternalPackageFolder = true
+                    },
+                    onImportInternal: {
+                        showImportChoice = false
+                        pickingPackageFolder = true
+                    }
+                )
+                .transition(.opacity)
+            }
+            if showConfirmDialog {
+                SwitchConfirmOverlay(
+                    title: confirmTitle,
+                    message: confirmMessage,
+                    confirmLabel: confirmActionLabel,
+                    isDestructive: confirmDestructive,
+                    pad: pad,
+                    onCancel: { showConfirmDialog = false },
+                    onConfirm: {
+                        showConfirmDialog = false
+                        confirmOnAccept?()
+                    }
+                )
+                .transition(.opacity)
+            }
+            if library.moveProgress.active {
+                SwitchMoveProgressOverlay(
+                    progress: library.moveProgress,
+                    pad: pad,
+                    onCancel: { library.cancelActiveMove() }
+                )
+                .transition(.opacity)
+            }
         }
         .preferredColorScheme(themeMode == "dark" ? .dark : (themeMode == "light" ? .light : nil))
         .foregroundStyle(SwitchTheme.ink)
@@ -163,9 +220,18 @@ struct SwitchitupRootView: View {
             SwitchIconCache.shared.clearAll()
         }
         .onReceive(pad.commands) { handlePadCommand($0) }
-        .onChange(of: pickingPackageFolder) { _, open in
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("SwitchitupExternalDriveDisconnected"))) { _ in
+            library.reload()
+            launchError = "External drive disconnected during gameplay. Your saves have been flushed. Reconnect your USB drive or microSD card reader before launching again."
+        }
+        .onChange(of: anyFolderPickerOpen) { _, open in
             if open {
-                SwitchImportBrowser.showCancel { pickingPackageFolder = false }
+                SwitchImportBrowser.showCancel {
+                    pickingPackageFolder = false
+                    pickingExternalPackageFolder = false
+                    pickingReconnectFolder = false
+                    pickingMoveDestination = false
+                }
             } else {
                 SwitchImportBrowser.hideCancel()
             }
@@ -174,6 +240,31 @@ struct SwitchitupRootView: View {
             if case .success(let urls) = res, let url = urls.first {
                 library.importPackageFolder(from: url)
             }
+        }
+        .fileImporter(isPresented: $pickingExternalPackageFolder, allowedContentTypes: [.folder], allowsMultipleSelection: false) { res in
+            if case .success(let urls) = res, let url = urls.first {
+                library.linkExternalPackageFolder(from: url)
+            }
+        }
+        .fileImporter(isPresented: $pickingReconnectFolder, allowedContentTypes: [.folder], allowsMultipleSelection: false) { res in
+            if case .success(let urls) = res, let url = urls.first, let tid = reconnectTargetTitleID {
+                library.reconnectExternalPackage(titleID: tid, pickedURL: url)
+                if case .game(let oldPkg) = screen,
+                   let refreshed = library.games.first(where: { $0.titleID == oldPkg.titleID && $0.storageKind == oldPkg.storageKind }) {
+                    screen = .game(refreshed)
+                }
+            }
+            reconnectTargetTitleID = nil
+        }
+        .fileImporter(isPresented: $pickingMoveDestination, allowedContentTypes: [.folder], allowsMultipleSelection: false) { res in
+            if case .success(let urls) = res, let url = urls.first, let pkg = moveTargetPkg {
+                library.moveGameToExternal(pkg: pkg, destinationParentURL: url) { ok, _ in
+                    if ok, let refreshed = library.games.first(where: { $0.titleID == pkg.titleID && $0.isExternal }) {
+                        screen = .game(refreshed)
+                    }
+                }
+            }
+            moveTargetPkg = nil
         }
         .fileImporter(isPresented: $pickingSavesFolder, allowedContentTypes: [.folder], allowsMultipleSelection: false) { res in
             if case .success(let urls) = res, let url = urls.first {
@@ -315,14 +406,14 @@ struct SwitchitupRootView: View {
                         // Import Game / Update tile
                         let importIdx = library.games.count
                         let importFocused = (focusedDockIdx == -1 && focusedGameIdx == importIdx)
-                        Button { pickingPackageFolder = true } label: {
+                        Button { showImportChoice = true } label: {
                             VStack(spacing: 12) {
                                 Circle().fill(SwitchTheme.surfaceAlt).frame(width: 60, height: 60)
                                     .overlay(Image(systemName: "plus").font(.system(size: 26, weight: .bold)).foregroundStyle(SwitchTheme.muted))
-                                Text("Import Game / Update")
+                                Text("Add / Import Game")
                                     .font(.system(.callout, design: .rounded).weight(.semibold))
                                     .foregroundStyle(SwitchTheme.muted)
-                                Text(".swpkg or .swupd")
+                                Text("External Drive or iPad")
                                     .font(.caption)
                                     .foregroundStyle(SwitchTheme.muted.opacity(0.8))
                             }
@@ -361,11 +452,30 @@ struct SwitchitupRootView: View {
                     .scaledToFill()
                     .frame(width: 240, height: 240)
                     .clipped()
+                    .opacity(pkg.isExternal && !pkg.isExternalConnected ? 0.55 : 1.0)
             } else {
                 SwitchFallbackGameArt(title: pkg.name)
                     .frame(width: 240, height: 240)
+                    .opacity(pkg.isExternal && !pkg.isExternalConnected ? 0.55 : 1.0)
             }
             LinearGradient(colors: [.clear, .black.opacity(0.78)], startPoint: .center, endPoint: .bottom)
+            if pkg.isExternal {
+                VStack {
+                    HStack {
+                        Label(
+                            pkg.isExternalConnected ? (pkg.volumeName ?? "External") : "Disconnected",
+                            systemImage: pkg.isExternalConnected ? "externaldrive.fill" : "externaldrive.badge.exclamationmark"
+                        )
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9).padding(.vertical, 5)
+                        .background((pkg.isExternalConnected ? Color.black.opacity(0.72) : SwitchTheme.amber.opacity(0.92)), in: Capsule())
+                        Spacer()
+                    }
+                    Spacer()
+                }
+                .padding(12)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(pkg.name)
                     .font(.system(.headline, design: .rounded).weight(.bold))
@@ -393,8 +503,8 @@ struct SwitchitupRootView: View {
         return [
             ("Amiibo", "wave.3.right.circle.fill", SwitchTheme.purple, { screen = .amiibo }),
             ("Controllers", "gamecontroller.fill", SwitchTheme.cyan, { screen = .controllers }),
-            ("Settings", "gearshape.fill", SwitchTheme.ink, { screen = .settings(titleID: firstTID, category: .performance) }),
-            ("Import", "plus.circle.fill", SwitchTheme.amber, { pickingPackageFolder = true }),
+            ("Settings", "gearshape.fill", SwitchTheme.ink, { screen = .settings(titleID: firstTID, category: .performance, returnToGame: nil) }),
+            ("Add Game", "plus.circle.fill", SwitchTheme.amber, { showImportChoice = true }),
             (isDark ? "Light" : "Dark", isDark ? "sun.max.fill" : "moon.fill", isDark ? SwitchTheme.amber : SwitchTheme.psBlue, { themeMode = isDark ? "light" : "dark" }),
             ("Power", "power", SwitchTheme.coral, { showPowerMenu = true }),
         ]
@@ -431,119 +541,323 @@ struct SwitchitupRootView: View {
 
     // MARK: - Streamlined Game Page (links to Per-Game Settings App)
 
-    private func gameDetailView(_ pkg: SwitchGamePackage) -> some View {
-        let prefs = SwitchGamePrefs.load(for: pkg.titleID)
+    private enum GameDetailAction: Hashable {
+        case playOrResume
+        case reconnectExternal
+        case openSettings
+        case moveGame
+        case toggleExternalCache
+        case openAmiibo
+        case removeFromLibrary
+        case closeSoftware
+    }
+
+    private func gameDetailActions(for pkg: SwitchGamePackage) -> [GameDetailAction] {
         let isSuspended = (activeSuspendedTitleID == pkg.titleID)
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Button { screen = .home } label: {
-                    Label("Home Menu", systemImage: "chevron.left")
-                        .font(.system(.callout, design: .rounded).weight(.semibold))
-                        .padding(.horizontal, 16).padding(.vertical, 9)
-                        .background(SwitchTheme.surface, in: Capsule())
-                        .overlay(Capsule().stroke(SwitchTheme.border, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
+        var list: [GameDetailAction] = [.playOrResume]
+        if pkg.isExternal && !pkg.isExternalConnected {
+            list.append(.reconnectExternal)
+        }
+        list.append(.openSettings)
+        if !pkg.isLegacyEmbedded {
+            list.append(.moveGame)
+        }
+        if pkg.isExternal {
+            list.append(.toggleExternalCache)
+        }
+        list.append(.openAmiibo)
+        if !pkg.isLegacyEmbedded {
+            list.append(.removeFromLibrary)
+        }
+        if isSuspended {
+            list.append(.closeSoftware)
+        }
+        return list
+    }
 
-                HStack(alignment: .top, spacing: 36) {
-                    VStack(spacing: 16) {
-                        gameTileCard(pkg: pkg, focused: false)
-                        HStack(spacing: 10) {
-                            Circle().fill(SwitchTheme.mint).frame(width: 10, height: 10)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Full-Power Gameplay Mode")
-                                    .font(.footnote.weight(.bold)).foregroundStyle(Color(red: 0.02, green: 0.37, blue: 0.27))
-                                Text("UI suspends & releases RAM while playing")
-                                    .font(.caption).foregroundStyle(Color(red: 0.02, green: 0.47, blue: 0.34))
-                            }
-                        }
-                        .padding(12)
-                        .frame(width: 240, alignment: .leading)
-                        .background(SwitchTheme.mint.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
-                    }
-
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text(pkg.name)
-                            .font(.system(.largeTitle, design: .rounded).weight(.bold))
-                        Text("\(pkg.publisher)  •  Ver. \(pkg.version)")
-                            .font(.callout).foregroundStyle(SwitchTheme.muted)
-
-                        // Read-only active profile summary pills
-                        HStack(spacing: 10) {
-                            summaryPill("\(prefs.fpsTarget) fps", tint: SwitchTheme.cyanDeep, bg: SwitchTheme.cyan.opacity(0.15))
-                            summaryPill(prefs.opMode == "1" ? "Docked" : "Handheld", tint: SwitchTheme.ink, bg: SwitchTheme.surfaceAlt)
-                            summaryPill("\(Int(round(prefs.renderScale * 100)))% Scale", tint: SwitchTheme.ink, bg: SwitchTheme.surfaceAlt)
-                            summaryPill(prefs.ramLimitMB > 0 ? String(format: "RAM %.1f GB", Double(prefs.ramLimitMB) / 1024.0) : "RAM Auto",
-                                        tint: Color(red: 0.02, green: 0.37, blue: 0.27), bg: SwitchTheme.mint.opacity(0.14))
-                        }
-
-                        // Primary Play / Resume button
-                        Button { requestPlayOrResume(pkg) } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "play.fill").font(.system(size: 20, weight: .bold))
-                                Text(isSuspended ? "Resume Game" : "Play Game")
-                                    .font(.system(.title3, design: .rounded).weight(.bold))
-                            }
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 16)
-                            .background(SwitchTheme.cyan, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-
-                        // Open Dedicated Per-Game Settings App
-                        Button { screen = .settings(titleID: pkg.titleID, category: .performance) } label: {
-                            Label("Open Game Settings (Frame Rate, Mode, RAM, Amiibo)", systemImage: "gearshape.fill")
-                                .font(.system(.callout, design: .rounded).weight(.semibold))
-                                .foregroundStyle(SwitchTheme.ink)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 14)
-                                .background(SwitchTheme.surfaceAlt, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-
-                        // Compact Amiibo Quick-Tap
-                        HStack(spacing: 12) {
-                            Circle().fill(SwitchTheme.purple).frame(width: 40, height: 40)
-                                .overlay(Image(systemName: "wave.3.right").foregroundStyle(.white))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(amiibo.activeTagName.isEmpty ? (prefs.selectedAmiibo.isEmpty ? "No Amiibo Selected" : prefs.selectedAmiibo) : "On Reader: \(amiibo.activeTagName)")
-                                    .font(.subheadline.weight(.semibold))
-                                Text("Tap before launch or use the in-game radial wheel")
-                                    .font(.caption).foregroundStyle(SwitchTheme.muted)
-                            }
-                            Spacer()
-                            Button("Open Amiibo App") { screen = .amiibo }
-                                .font(.footnote.weight(.bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14).padding(.vertical, 9)
-                                .background(SwitchTheme.purple, in: RoundedRectangle(cornerRadius: 12))
-                                .buttonStyle(.plain)
-                        }
-                        .padding(14)
-                        .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 16))
-                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(SwitchTheme.border, lineWidth: 1))
-
-                        if isSuspended {
-                            Button { front_ios_quit() } label: {
-                                Text("Close Software (Flush Saves & Exit)")
-                                    .font(.callout.weight(.semibold))
-                                    .foregroundStyle(SwitchTheme.coral)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 12)
-                                    .background(SwitchTheme.coral.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
-                                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(SwitchTheme.coral.opacity(0.4), lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(28)
-                .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(SwitchTheme.border, lineWidth: 1))
+    private func triggerGameDetailAction(_ action: GameDetailAction, pkg: SwitchGamePackage) {
+        let isSuspended = (activeSuspendedTitleID == pkg.titleID)
+        switch action {
+        case .playOrResume:
+            requestPlayOrResume(pkg)
+        case .reconnectExternal:
+            reconnectTargetTitleID = pkg.titleID
+            pickingReconnectFolder = true
+        case .openSettings:
+            screen = .settings(titleID: pkg.titleID, category: .performance, returnToGame: pkg)
+        case .moveGame:
+            if isSuspended || activeSuspendedTitleID != nil {
+                launchError = "Close the running game first before moving it."
+                return
             }
-            .padding(.horizontal, 36).padding(.vertical, 14)
+            if pkg.isExternal {
+                if !pkg.isExternalConnected {
+                    launchError = "Connect your external drive first before moving \(pkg.name) to iPad storage."
+                    return
+                }
+                let extDir = pkg.externalDataURL ?? URL(fileURLWithPath: pkg.lastKnownExternalPath ?? "")
+                let needed = SwitchLibraryStore.directoryTotalBytes(extDir, skipTopLevel: ["switchitup_cache"])
+                let avail = SwitchLibraryStore.volumeAvailableBytes(at: SwitchLibraryStore.docsURL) ?? 0
+                confirmTitle = "Move Game to iPad Storage?"
+                confirmMessage = "Copies \(pkg.name) (\(SwitchLibraryStore.formatBytes(needed))) to your iPad (\(SwitchLibraryStore.formatBytes(avail)) free), verifies every file, keeps your saves and pipeline cache intact, and only then removes the external copy."
+                confirmActionLabel = "Move to iPad"
+                confirmDestructive = false
+                confirmOnAccept = {
+                    library.moveGameToInternal(pkg: pkg) { ok, _ in
+                        if ok, let refreshed = library.games.first(where: { $0.titleID == pkg.titleID && !$0.isExternal }) {
+                            screen = .game(refreshed)
+                        }
+                    }
+                }
+                showConfirmDialog = true
+            } else {
+                moveTargetPkg = pkg
+                pickingMoveDestination = true
+            }
+        case .toggleExternalCache:
+            library.setExternalCacheOnDrive(titleID: pkg.titleID, enabled: !pkg.cacheOnExternalDrive)
+            if let refreshed = library.games.first(where: { $0.id == pkg.id }) {
+                screen = .game(refreshed)
+            }
+        case .openAmiibo:
+            screen = .amiibo
+        case .removeFromLibrary:
+            if isSuspended {
+                launchError = "Close the running game first before removing it from your library."
+                return
+            }
+            confirmTitle = pkg.isExternal ? "Remove from Library?" : "Remove Internal Game?"
+            confirmMessage = pkg.isExternal
+                ? "Removes \(pkg.name) from Switchitup's library and clears its small local code copy. No files on your external drive and no saves will be deleted."
+                : "Deletes the internal copy of \(pkg.name) from iPad storage. Your saves and settings will be preserved."
+            confirmActionLabel = "Remove"
+            confirmDestructive = true
+            confirmOnAccept = {
+                library.removeGameFromLibrary(pkg)
+                screen = .home
+            }
+            showConfirmDialog = true
+        case .closeSoftware:
+            front_ios_quit()
+        }
+    }
+
+    private func gameDetailView(_ pkg: SwitchGamePackage) -> some View {
+        let currentPkg = library.games.first(where: { $0.id == pkg.id }) ?? pkg
+        let prefs = SwitchGamePrefs.load(for: currentPkg.titleID)
+        let isSuspended = (activeSuspendedTitleID == currentPkg.titleID)
+        let actions = gameDetailActions(for: currentPkg)
+        let safeFocus = min(max(0, gameDetailFocusIdx), max(0, actions.count - 1))
+
+        return ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Button { screen = .home } label: {
+                        Label("Home Menu (B)", systemImage: "chevron.left")
+                            .font(.system(.callout, design: .rounded).weight(.semibold))
+                            .padding(.horizontal, 16).padding(.vertical, 9)
+                            .background(SwitchTheme.surface, in: Capsule())
+                            .overlay(Capsule().stroke(SwitchTheme.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    HStack(alignment: .top, spacing: 36) {
+                        VStack(spacing: 16) {
+                            gameTileCard(pkg: currentPkg, focused: false)
+                            HStack(spacing: 10) {
+                                Circle().fill(currentPkg.isExternal && !currentPkg.isExternalConnected ? SwitchTheme.amber : SwitchTheme.mint).frame(width: 10, height: 10)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(currentPkg.storageBadgeText)
+                                        .font(.footnote.weight(.bold)).foregroundStyle(SwitchTheme.ink)
+                                    Text(currentPkg.isExternal
+                                         ? (currentPkg.cacheOnExternalDrive ? "Saves on iPad • Cache on Drive" : "Saves & Cache on iPad")
+                                         : "UI suspends & releases RAM while playing")
+                                        .font(.caption).foregroundStyle(SwitchTheme.muted)
+                                }
+                            }
+                            .padding(12)
+                            .frame(width: 240, alignment: .leading)
+                            .background(SwitchTheme.mint.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+                        }
+
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text(currentPkg.name)
+                                .font(.system(.largeTitle, design: .rounded).weight(.bold))
+                            Text("\(currentPkg.publisher)  •  Ver. \(currentPkg.version)")
+                                .font(.callout).foregroundStyle(SwitchTheme.muted)
+
+                            if currentPkg.isExternal && !currentPkg.isExternalConnected {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "externaldrive.badge.exclamationmark")
+                                        .font(.title2).foregroundStyle(SwitchTheme.amber)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("External Drive Not Connected")
+                                            .font(.subheadline.weight(.bold))
+                                        Text("Plug in your USB drive or microSD card reader, then press Play to retry or choose Reconnect External Folder.")
+                                            .font(.caption).foregroundStyle(SwitchTheme.muted)
+                                    }
+                                }
+                                .padding(14)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(SwitchTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 14))
+                                .overlay(RoundedRectangle(cornerRadius: 14).stroke(SwitchTheme.amber.opacity(0.55), lineWidth: 1))
+                            }
+
+                            HStack(spacing: 10) {
+                                summaryPill("\(prefs.fpsTarget) fps", tint: SwitchTheme.cyanDeep, bg: SwitchTheme.cyan.opacity(0.15))
+                                summaryPill(prefs.opMode == "1" ? "Docked" : "Handheld", tint: SwitchTheme.ink, bg: SwitchTheme.surfaceAlt)
+                                summaryPill("\(Int(round(prefs.renderScale * 100)))% Scale", tint: SwitchTheme.ink, bg: SwitchTheme.surfaceAlt)
+                                summaryPill(prefs.ramLimitMB > 0 ? String(format: "RAM %.1f GB", Double(prefs.ramLimitMB) / 1024.0) : "RAM Auto",
+                                            tint: Color(red: 0.02, green: 0.37, blue: 0.27), bg: SwitchTheme.mint.opacity(0.14))
+                            }
+
+                            ForEach(Array(actions.enumerated()), id: \.offset) { idx, action in
+                                let focused = (idx == safeFocus)
+                                gameDetailButton(action: action, pkg: currentPkg, prefs: prefs, isSuspended: isSuspended, focused: focused)
+                                    .id("gd_\(idx)")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(28)
+                    .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(SwitchTheme.border, lineWidth: 1))
+                }
+                .padding(.horizontal, 36).padding(.vertical, 14)
+            }
+            .onChange(of: gameDetailScrollTick) { _, _ in
+                withAnimation(.easeOut(duration: 0.14)) {
+                    scrollProxy.scrollTo("gd_\(min(max(0, gameDetailFocusIdx), max(0, actions.count - 1)))", anchor: .center)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func gameDetailButton(action: GameDetailAction, pkg: SwitchGamePackage, prefs: SwitchGamePrefs, isSuspended: Bool, focused: Bool) -> some View {
+        switch action {
+        case .playOrResume:
+            Button { triggerGameDetailAction(action, pkg: pkg) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: pkg.isExternal && !pkg.isExternalConnected ? "arrow.clockwise" : "play.fill")
+                        .font(.system(size: 20, weight: .bold))
+                    Text(isSuspended ? "Resume Game" : (pkg.isExternal && !pkg.isExternalConnected ? "Retry Launch (Check Drive)" : "Play Game"))
+                        .font(.system(.title3, design: .rounded).weight(.bold))
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 15)
+                .background((pkg.isExternal && !pkg.isExternalConnected ? SwitchTheme.amber : SwitchTheme.cyan), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(focused ? SwitchTheme.ink : Color.clear, lineWidth: 3))
+            }
+            .buttonStyle(.plain)
+
+        case .reconnectExternal:
+            Button { triggerGameDetailAction(action, pkg: pkg) } label: {
+                Label("Reconnect External Folder…", systemImage: "folder.badge.questionmark")
+                    .font(.system(.callout, design: .rounded).weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(SwitchTheme.amber, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(focused ? SwitchTheme.ink : Color.clear, lineWidth: 3))
+            }
+            .buttonStyle(.plain)
+
+        case .openSettings:
+            Button { triggerGameDetailAction(action, pkg: pkg) } label: {
+                Label("Open Game Settings (Frame Rate, Mode, RAM, Controls)", systemImage: "gearshape.fill")
+                    .font(.system(.callout, design: .rounded).weight(.semibold))
+                    .foregroundStyle(SwitchTheme.ink)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(SwitchTheme.surfaceAlt, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(focused ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+            }
+            .buttonStyle(.plain)
+
+        case .moveGame:
+            Button { triggerGameDetailAction(action, pkg: pkg) } label: {
+                Label(
+                    pkg.isExternal ? "Move Game to iPad Storage…" : "Move Game to External Drive…",
+                    systemImage: pkg.isExternal ? "ipad.and.arrow.forward" : "externaldrive.badge.plus"
+                )
+                .font(.system(.callout, design: .rounded).weight(.semibold))
+                .foregroundStyle(SwitchTheme.ink)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(SwitchTheme.surfaceAlt, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(focused ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+            }
+            .buttonStyle(.plain)
+
+        case .toggleExternalCache:
+            Button { triggerGameDetailAction(action, pkg: pkg) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "cylinder.split.1x2.fill").foregroundStyle(SwitchTheme.cyanDeep)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pipeline Cache Location: \(pkg.cacheOnExternalDrive ? "External Drive" : "iPad Storage (Default)")")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(SwitchTheme.ink)
+                        Text(pkg.cacheOnExternalDrive
+                             ? "Stored in switchitup_cache/ inside the external game folder to save iPad space."
+                             : "Stored on your iPad for fastest loading. Press A or tap to store on the external drive.")
+                            .font(.caption).foregroundStyle(SwitchTheme.muted)
+                    }
+                    Spacer()
+                    Text("Switch").font(.caption.weight(.bold)).foregroundStyle(SwitchTheme.cyanDeep)
+                }
+                .padding(13)
+                .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(focused ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focused ? 3 : 1))
+            }
+            .buttonStyle(.plain)
+
+        case .openAmiibo:
+            Button { triggerGameDetailAction(action, pkg: pkg) } label: {
+                HStack(spacing: 12) {
+                    Circle().fill(SwitchTheme.purple).frame(width: 38, height: 38)
+                        .overlay(Image(systemName: "wave.3.right").foregroundStyle(.white))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(amiibo.activeTagName.isEmpty ? (prefs.selectedAmiibo.isEmpty ? "No Amiibo Selected" : prefs.selectedAmiibo) : "On Reader: \(amiibo.activeTagName)")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(SwitchTheme.ink)
+                        Text("Open Amiibo App — tap before launch or use in-game wheel")
+                            .font(.caption).foregroundStyle(SwitchTheme.muted)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundStyle(SwitchTheme.muted)
+                }
+                .padding(13)
+                .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(focused ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focused ? 3 : 1))
+            }
+            .buttonStyle(.plain)
+
+        case .removeFromLibrary:
+            Button { triggerGameDetailAction(action, pkg: pkg) } label: {
+                Label(
+                    pkg.isExternal ? "Remove from Library (Keeps External Files & Saves)" : "Remove Game from iPad (Keeps Saves)",
+                    systemImage: "trash"
+                )
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(SwitchTheme.coral)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(SwitchTheme.coral.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(focused ? SwitchTheme.coral : SwitchTheme.coral.opacity(0.35), lineWidth: focused ? 3 : 1))
+            }
+            .buttonStyle(.plain)
+
+        case .closeSoftware:
+            Button { triggerGameDetailAction(action, pkg: pkg) } label: {
+                Text("Close Software (Flush Saves & Exit)")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(SwitchTheme.coral)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(SwitchTheme.coral.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(focused ? SwitchTheme.coral : SwitchTheme.coral.opacity(0.4), lineWidth: focused ? 3 : 1))
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -560,6 +874,13 @@ struct SwitchitupRootView: View {
             launchOrResume(pkg)
             return
         }
+        if pkg.isExternal {
+            if library.ensureExternalReadyForLaunch(pkg) == nil {
+                library.reload()
+                launchError = "External drive for \(pkg.name) is not connected. Plug in your USB drive or microSD card reader, then try again or choose Reconnect External Folder."
+                return
+            }
+        }
         sw_prepare_save_env_for_title(pkg.titleID)
         userPickerPkg = pkg
     }
@@ -569,21 +890,51 @@ struct SwitchitupRootView: View {
         let prefs = SwitchGamePrefs.load(for: pkg.titleID)
         prefs.applyToEnvironment()
 
+        if activeSuspendedTitleID == pkg.titleID {
+            pad.stop()
+            controllers.stopObserving()
+            SwitchIconCache.shared.clearAll()
+            onResumeGame()
+            return
+        }
+        if pkg.isLegacyEmbedded {
+            pad.stop()
+            controllers.stopObserving()
+            SwitchIconCache.shared.clearAll()
+            onLaunchGame()
+            return
+        }
+
+        let localDir: URL
+        let dataDir: URL
+        if pkg.isExternal {
+            guard let resolved = library.ensureExternalReadyForLaunch(pkg) else {
+                library.reload()
+                launchError = "External drive for \(pkg.name) is not connected. Plug in your USB drive or microSD card reader and try again."
+                return
+            }
+            localDir = resolved.localDir
+            dataDir = resolved.dataDir
+        } else {
+            localDir = pkg.directoryURL
+            dataDir = pkg.directoryURL
+        }
+
         // Release all UI resources before handing control to the game
         pad.stop()
         controllers.stopObserving()
         SwitchIconCache.shared.clearAll()
 
-        if activeSuspendedTitleID == pkg.titleID {
-            onResumeGame()
-            return
-        }
-        if pkg.isLegacyEmbedded {
-            onLaunchGame()
-            return
-        }
         var errBuf = [CChar](repeating: 0, count: 512)
-        let ok = sw_launch_game_package(pkg.directoryURL.path, pkg.titleID, &errBuf, errBuf.count)
+        let ok = sw_launch_game_package_ex(
+            localDir.path,
+            dataDir.path,
+            pkg.titleID,
+            pkg.isExternal,
+            pkg.cacheOnExternalDrive,
+            &errBuf,
+            errBuf.count
+        )
         if ok != 0 {
             onLaunchGame()
         } else {
@@ -596,17 +947,26 @@ struct SwitchitupRootView: View {
 
     // MARK: - Dedicated Settings App (Per-Game Scope, Plain English)
 
-    private func settingsAppView(initialTitleID: String, initialCategory: SwitchSettingsCategory) -> some View {
+    private func settingsAppView(initialTitleID: String, initialCategory: SwitchSettingsCategory, returnToGame: SwitchGamePackage?) -> some View {
         SwitchSettingsPane(
             games: library.games,
             pad: pad,
             amiibo: amiibo,
+            startInDetail: returnToGame != nil,
             memUsedBytes: memUsedBytes,
             memAvailBytes: memAvailBytes,
             selectedTitleID: initialTitleID,
             selectedCategory: initialCategory,
-            onBack: { screen = .home },
+            onBack: {
+                if let g = returnToGame {
+                    let refreshed = library.games.first(where: { $0.id == g.id }) ?? g
+                    screen = .game(refreshed)
+                } else {
+                    screen = .home
+                }
+            },
             onPickPackage: { pickingPackageFolder = true },
+            onAddExternalPackage: { pickingExternalPackageFolder = true },
             onChooseSavesFolder: { pickingSavesFolder = true },
             onMoveSavesFolder: { pickingMoveSavesFolder = true },
             onOpenControllers: { screen = .controllers },
@@ -621,6 +981,7 @@ struct SwitchitupRootView: View {
             isOverlayActive: hasModalOverlay,
             storageBanner: storageBanner
         )
+        .id("settings_\(initialTitleID)_\(returnToGame?.id ?? "home")")
     }
 
     // MARK: - Dedicated Amiibo App (Standalone Manager for Preloaded & Imported .bin Files)
@@ -872,9 +1233,12 @@ struct SwitchitupRootView: View {
             front_screenshot_take()
             return
         }
-        if pickingPackageFolder {
+        if anyFolderPickerOpen {
             if case .back = cmd {
                 pickingPackageFolder = false
+                pickingExternalPackageFolder = false
+                pickingReconnectFolder = false
+                pickingMoveDestination = false
                 SwitchImportBrowser.dismissPresentedPicker()
                 SwitchImportBrowser.hideCancel()
             }
@@ -905,20 +1269,38 @@ struct SwitchitupRootView: View {
                 else { focusedDockIdx = (focusedDockIdx - 1 + dockItems.count) % dockItems.count }
             case .confirm:
                 if focusedDockIdx >= 0 { dockItems[focusedDockIdx].action() }
-                else if focusedGameIdx < library.games.count { screen = .game(library.games[focusedGameIdx]) }
-                else { pickingPackageFolder = true }
+                else if focusedGameIdx < library.games.count {
+                    gameDetailFocusIdx = 0
+                    screen = .game(library.games[focusedGameIdx])
+                } else {
+                    showImportChoice = true
+                }
             case .secondaryY:
                 screen = .controllers
             case .options, .secondaryX:
-                let tid = focusedGameIdx < library.games.count ? library.games[focusedGameIdx].titleID : "GLOBAL"
-                screen = .settings(titleID: tid, category: .performance)
+                let pkg = focusedGameIdx < library.games.count ? library.games[focusedGameIdx] : nil
+                let tid = pkg?.titleID ?? "global"
+                screen = .settings(titleID: tid, category: .performance, returnToGame: nil)
             default: break
             }
         case .game(let pkg):
+            let currentPkg = library.games.first(where: { $0.id == pkg.id }) ?? pkg
+            let actions = gameDetailActions(for: currentPkg)
             switch cmd {
             case .back: screen = .home
-            case .confirm: requestPlayOrResume(pkg)
-            case .secondaryX, .options: screen = .settings(titleID: pkg.titleID, category: .performance)
+            case .up:
+                gameDetailFocusIdx = max(0, gameDetailFocusIdx - 1)
+                gameDetailScrollTick += 1
+            case .down:
+                gameDetailFocusIdx = min(max(0, actions.count - 1), gameDetailFocusIdx + 1)
+                gameDetailScrollTick += 1
+            case .confirm:
+                let idx = min(max(0, gameDetailFocusIdx), max(0, actions.count - 1))
+                if idx < actions.count {
+                    triggerGameDetailAction(actions[idx], pkg: currentPkg)
+                }
+            case .secondaryX, .options:
+                screen = .settings(titleID: currentPkg.titleID, category: .performance, returnToGame: currentPkg)
             case .secondaryY: screen = .controllers
             default: break
             }
@@ -961,9 +1343,10 @@ private struct SwitchSettingsPane: View {
     let games: [SwitchGamePackage]
     @ObservedObject var pad: SwitchitupPadNavigator
     @ObservedObject var amiibo: SwitchAmiiboStore
+    let startInDetail: Bool
     @State private var focusInDetail: Bool = false
     @State private var focusedRow: Int = 0
-    @State private var scrollAnchorID: String = "srow_0"
+    @State private var scrollTick: Int = 0
     let memUsedBytes: UInt64
     let memAvailBytes: UInt64
     @State var selectedTitleID: String
@@ -971,6 +1354,7 @@ private struct SwitchSettingsPane: View {
     let onBack: () -> Void
     @AppStorage("sw.ui.theme") private var themeMode: String = "light"
     let onPickPackage: () -> Void
+    let onAddExternalPackage: () -> Void
     let onChooseSavesFolder: () -> Void
     let onMoveSavesFolder: () -> Void
     let onOpenControllers: () -> Void
@@ -1068,7 +1452,7 @@ private struct SwitchSettingsPane: View {
                         Button {
                             selectedCategory = cat
                             focusedRow = 0
-                            scrollAnchorID = "srow_0"
+                            scrollTick += 1
                         } label: {
                             HStack {
                                 RoundedRectangle(cornerRadius: 2)
@@ -1114,14 +1498,21 @@ private struct SwitchSettingsPane: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 22))
                     .overlay(RoundedRectangle(cornerRadius: 22).stroke(focusInDetail ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focusInDetail ? 2 : 1))
-                    .onChange(of: scrollAnchorID) { _, newID in
-                        withAnimation(.easeOut(duration: 0.15)) { scrollProxy.scrollTo(newID, anchor: .center) }
+                    .onChange(of: scrollTick) { _, _ in
+                        withAnimation(.easeOut(duration: 0.15)) { scrollProxy.scrollTo("srow_\(focusedRow)", anchor: .center) }
                     }
                 }
             }
             .padding(.horizontal, 32).padding(.bottom, 12)
         }
-        .onAppear { prefs = SwitchGamePrefs.load(for: selectedTitleID) }
+        .onAppear {
+            prefs = SwitchGamePrefs.load(for: selectedTitleID)
+            if startInDetail {
+                focusInDetail = true
+                focusedRow = 0
+                scrollTick += 1
+            }
+        }
         .onChange(of: prefs) { _, newVal in newVal.save(for: selectedTitleID) }
         .onReceive(pad.commands) { cmd in
             guard !isOverlayActive else { return }
@@ -1141,7 +1532,7 @@ private struct SwitchSettingsPane: View {
         case .memory: return 2
         case .localPlay: return 2
         case .controls: return 12
-        case .advanced: return 4
+        case .advanced: return 5
         }
     }
 
@@ -1166,15 +1557,15 @@ private struct SwitchSettingsPane: View {
             case .up:
                 selectedCategory = cats[(catIdx - 1 + cats.count) % cats.count]
                 focusedRow = 0
-                scrollAnchorID = "srow_0"
+                scrollTick += 1
             case .down:
                 selectedCategory = cats[(catIdx + 1) % cats.count]
                 focusedRow = 0
-                scrollAnchorID = "srow_0"
+                scrollTick += 1
             case .right, .confirm:
                 focusInDetail = true
                 focusedRow = 0
-                scrollAnchorID = "srow_0"
+                scrollTick += 1
             case .back:
                 onBack()
             default: break
@@ -1184,12 +1575,12 @@ private struct SwitchSettingsPane: View {
             switch cmd {
             case .up:
                 focusedRow = max(0, focusedRow - 1)
-                scrollAnchorID = "srow_\(focusedRow)"
+                scrollTick += 1
             case .down:
                 focusedRow = min(maxRow, focusedRow + 1)
-                scrollAnchorID = "srow_\(focusedRow)"
+                scrollTick += 1
             case .back:
-                focusInDetail = false
+                if startInDetail { onBack() } else { focusInDetail = false }
             case .left:
                 if !nudgeFocusedControl(-1) { focusInDetail = false }
             case .right:
@@ -1342,8 +1733,9 @@ private struct SwitchSettingsPane: View {
             switch focusedRow {
             case 0: onChooseSavesFolder()
             case 1: onMoveSavesFolder()
-            case 2: onPickPackage()
-            case 3: resetToDefaults()
+            case 2: onAddExternalPackage()
+            case 3: onPickPackage()
+            case 4: resetToDefaults()
             default: break
             }
         }
@@ -1747,7 +2139,7 @@ private struct SwitchSettingsPane: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(SwitchTheme.muted)
                     .textSelection(.enabled)
-                Text("Folder layout: Games/<TitleID>/ (game packages), Updates/<TitleID>/ (updates & DLC), Saves/<TitleID>/ (per-game & per-user saves — kept separate so updates/reinstalls never lose saves).")
+                Text("Folder layout: Games/<TitleID>/ (internal packages), ExternalCache/<TitleID>/ (small local code for external games), PipelineCache/<TitleID>/ (separate per-game shader caches), Saves/<TitleID>/ (per-game & per-user saves — preserved across moves and updates).")
                     .font(.caption).foregroundStyle(SwitchTheme.muted)
             }
             .padding(14)
@@ -1787,19 +2179,33 @@ private struct SwitchSettingsPane: View {
 
             Divider()
 
+            Button(action: onAddExternalPackage) {
+                HStack {
+                    Label("Add Game from External Drive (USB / SSD / microSD)", systemImage: "externaldrive.badge.plus")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                }
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .background(SwitchTheme.cyanDeep, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 2 ? SwitchTheme.ink : Color.clear, lineWidth: 3))
+            }
+            .buttonStyle(.plain)
+            .id("srow_2")
+
             Button(action: onPickPackage) {
                 HStack {
-                    Label("Import Game or Update Package (.swpkg / .swupd)", systemImage: "tray.and.arrow.down.fill")
+                    Label("Import Full Copy or Update (.swpkg / .swupd)", systemImage: "tray.and.arrow.down.fill")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(.white)
                     Spacer()
                 }
                 .padding(.horizontal, 18).padding(.vertical, 12)
                 .background(SwitchTheme.mint, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 2 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 3 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
             }
             .buttonStyle(.plain)
-            .id("srow_2")
+            .id("srow_3")
 
             Button(action: resetToDefaults) {
                 HStack {
@@ -1810,10 +2216,10 @@ private struct SwitchSettingsPane: View {
                 }
                 .padding(.horizontal, 18).padding(.vertical, 12)
                 .background(SwitchTheme.coral, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 3 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 4 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
             }
             .buttonStyle(.plain)
-            .id("srow_3")
+            .id("srow_4")
         }
     }
 
@@ -1864,6 +2270,10 @@ private struct SwitchUserSelectorOverlay: View {
 
     @State private var users: [AccountUsers.Entry] = []
     @State private var selectedIdx: Int = 0
+    @State private var focusedAvatarIdx: Int = 0
+    @State private var focusSection: Int = 0        // 0 = Users row, 1 = Co-op row, 2 = Action buttons
+    @State private var focusedActionBtn: Int = 1    // 0 = Back, 1 = Start Software
+    @State private var scrollTick: Int = 0
     @State private var coopEnabled: Bool = false
     @State private var coopSlot: Int = -1
     @State private var addingUser: Bool = false
@@ -1876,17 +2286,29 @@ private struct SwitchUserSelectorOverlay: View {
         Color(red: 0.92, green: 0.28, blue: 0.60), Color(red: 0.10, green: 0.72, blue: 0.65),
     ]
 
+    private var canAddUser: Bool { users.count < AccountUsers.maxUsers }
+    private var maxAvatarIdx: Int { max(0, canAddUser ? users.count : users.count - 1) }
+
+    private var coopCandidates: [AccountUsers.Entry] {
+        let p1Slot = users[safe: selectedIdx]?.slot ?? 0
+        return users.filter { $0.slot != p1Slot }
+    }
+
+    private var coopName: String {
+        coopCandidates.first(where: { $0.slot == coopSlot })?.name ?? coopCandidates.first?.name ?? "None"
+    }
+
     var body: some View {
         ZStack {
             Color.black.opacity(0.55).ignoresSafeArea()
                 .onTapGesture { onCancel() }
 
-            VStack(spacing: 22) {
+            VStack(spacing: 20) {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Select a User")
                             .font(.system(.title2, design: .rounded).weight(.bold))
-                        Text(pkg.name)
+                        Text("\(pkg.name)  •  D-Pad: Navigate  •  A: Select  •  B: Back")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(SwitchTheme.muted)
                     }
@@ -1899,129 +2321,162 @@ private struct SwitchUserSelectorOverlay: View {
                     .buttonStyle(.plain)
                 }
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 18) {
-                        ForEach(Array(users.enumerated()), id: \.offset) { idx, user in
-                            let isSelected = (idx == selectedIdx)
-                            let isCoop = (coopEnabled && user.slot == coopSlot)
-                            Button {
-                                selectedIdx = idx
-                                if coopSlot == user.slot { coopSlot = -1 }
-                            } label: {
-                                VStack(spacing: 10) {
-                                    ZStack(alignment: .topTrailing) {
-                                        Circle()
-                                            .fill(avatarColors[user.slot % avatarColors.count])
-                                            .frame(width: 82, height: 82)
-                                            .overlay(
-                                                Text(String(user.name.prefix(1)).uppercased())
-                                                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                ScrollViewReader { scrollProxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 18) {
+                            ForEach(Array(users.enumerated()), id: \.offset) { idx, user in
+                                let isSelected = (idx == selectedIdx)
+                                let isFocused = (focusSection == 0 && idx == focusedAvatarIdx)
+                                let isCoop = (coopEnabled && user.slot == coopSlot)
+                                Button {
+                                    focusSection = 0
+                                    focusedAvatarIdx = idx
+                                    selectedIdx = idx
+                                    fixCoopSelection()
+                                } label: {
+                                    VStack(spacing: 10) {
+                                        ZStack(alignment: .topTrailing) {
+                                            Circle()
+                                                .fill(avatarColors[user.slot % avatarColors.count])
+                                                .frame(width: 82, height: 82)
+                                                .overlay(
+                                                    Text(String(user.name.prefix(1)).uppercased())
+                                                        .font(.system(size: 34, weight: .bold, design: .rounded))
+                                                        .foregroundStyle(.white)
+                                                )
+                                                .overlay(
+                                                    Circle().stroke(isFocused ? SwitchTheme.cyan : (isSelected ? SwitchTheme.cyanDeep : (isCoop ? SwitchTheme.coral : Color.clear)), lineWidth: isFocused ? 5 : 3)
+                                                        .padding(-5)
+                                                )
+                                            if isSelected {
+                                                Text("P1")
+                                                    .font(.caption2.weight(.heavy))
                                                     .foregroundStyle(.white)
-                                            )
-                                            .overlay(
-                                                Circle().stroke(isSelected ? SwitchTheme.cyan : (isCoop ? SwitchTheme.coral : Color.clear), lineWidth: 4)
-                                                    .padding(-5)
-                                            )
-                                        if isSelected {
-                                            Text("P1")
-                                                .font(.caption2.weight(.heavy))
-                                                .foregroundStyle(.white)
-                                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                                .background(SwitchTheme.cyanDeep, in: Capsule())
-                                        } else if isCoop {
-                                            Text("P2")
-                                                .font(.caption2.weight(.heavy))
-                                                .foregroundStyle(.white)
-                                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                                .background(SwitchTheme.coral, in: Capsule())
+                                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                                    .background(SwitchTheme.cyanDeep, in: Capsule())
+                                            } else if isCoop {
+                                                Text("P2")
+                                                    .font(.caption2.weight(.heavy))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                                    .background(SwitchTheme.coral, in: Capsule())
+                                            }
                                         }
+                                        Text(user.name)
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(SwitchTheme.ink)
+                                            .lineLimit(1)
+                                            .frame(width: 96)
                                     }
-                                    Text(user.name)
-                                        .font(.subheadline.weight(.bold))
-                                        .foregroundStyle(SwitchTheme.ink)
-                                        .lineLimit(1)
-                                        .frame(width: 96)
+                                    .padding(12)
+                                    .background(isFocused ? SwitchTheme.cyan.opacity(0.14) : (isSelected ? SwitchTheme.cyan.opacity(0.07) : SwitchTheme.surfaceAlt), in: RoundedRectangle(cornerRadius: 18))
+                                    .overlay(RoundedRectangle(cornerRadius: 18).stroke(isFocused ? SwitchTheme.cyan : Color.clear, lineWidth: 2))
                                 }
-                                .padding(12)
-                                .background(isSelected ? SwitchTheme.cyan.opacity(0.10) : SwitchTheme.surfaceAlt, in: RoundedRectangle(cornerRadius: 18))
+                                .buttonStyle(.plain)
+                                .id("user_\(idx)")
                             }
-                            .buttonStyle(.plain)
-                        }
 
-                        if users.count < AccountUsers.maxUsers {
-                            Button { addingUser = true } label: {
-                                VStack(spacing: 10) {
-                                    Circle()
-                                        .fill(SwitchTheme.surfaceAlt)
-                                        .frame(width: 82, height: 82)
-                                        .overlay(Image(systemName: "plus").font(.system(size: 28, weight: .bold)).foregroundStyle(SwitchTheme.muted))
-                                    Text("Add User")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(SwitchTheme.muted)
+                            if canAddUser {
+                                let addFocused = (focusSection == 0 && focusedAvatarIdx == users.count)
+                                Button {
+                                    focusSection = 0
+                                    focusedAvatarIdx = users.count
+                                    addingUser = true
+                                } label: {
+                                    VStack(spacing: 10) {
+                                        Circle()
+                                            .fill(SwitchTheme.surfaceAlt)
+                                            .frame(width: 82, height: 82)
+                                            .overlay(Image(systemName: "plus").font(.system(size: 28, weight: .bold)).foregroundStyle(addFocused ? SwitchTheme.cyanDeep : SwitchTheme.muted))
+                                            .overlay(Circle().stroke(addFocused ? SwitchTheme.cyan : Color.clear, lineWidth: 4).padding(-4))
+                                        Text("Add User")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(addFocused ? SwitchTheme.cyanDeep : SwitchTheme.muted)
+                                    }
+                                    .padding(12)
+                                    .background(addFocused ? SwitchTheme.cyan.opacity(0.12) : SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 18))
+                                    .overlay(RoundedRectangle(cornerRadius: 18).stroke(addFocused ? SwitchTheme.cyan : Color.clear, lineWidth: 2))
                                 }
-                                .padding(12)
-                                .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 18))
+                                .buttonStyle(.plain)
+                                .id("user_\(users.count)")
                             }
-                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
+                    }
+                    .onChange(of: scrollTick) { _, _ in
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            scrollProxy.scrollTo("user_\(focusedAvatarIdx)", anchor: .center)
                         }
                     }
-                    .padding(.vertical, 6)
                 }
 
                 if users.count > 1 {
+                    let coopFocused = (focusSection == 1)
                     HStack(spacing: 12) {
-                        Toggle(isOn: $coopEnabled) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Co-op: Select Second User (Player 2)")
-                                    .font(.subheadline.weight(.bold))
-                                Text("Passes a second local profile for co-op saves and unlocks.")
-                                    .font(.caption).foregroundStyle(SwitchTheme.muted)
-                            }
-                        }
-                        .tint(SwitchTheme.coral)
-                        if coopEnabled {
-                            Picker("Player 2", selection: $coopSlot) {
-                                ForEach(users.filter { $0.slot != (users[safe: selectedIdx]?.slot ?? 0) }) { u in
-                                    Text(u.name).tag(u.slot)
+                        Button {
+                            focusSection = 1
+                            coopEnabled.toggle()
+                            fixCoopSelection()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: coopEnabled ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(coopEnabled ? SwitchTheme.coral : SwitchTheme.muted)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Co-op: Second User (Player 2)")
+                                        .font(.subheadline.weight(.bold)).foregroundStyle(SwitchTheme.ink)
+                                    Text(coopEnabled ? "Use Left/Right to change Player 2 (A toggles Co-op)" : "Press A or X to add a second local profile")
+                                        .font(.caption).foregroundStyle(SwitchTheme.muted)
                                 }
                             }
-                            .pickerStyle(.menu)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        if coopEnabled {
+                            HStack(spacing: 8) {
+                                Button { cycleCoop(-1) } label: {
+                                    Image(systemName: "chevron.left.circle.fill").font(.title3).foregroundStyle(SwitchTheme.coral)
+                                }.buttonStyle(.plain)
+                                Text(coopName)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(SwitchTheme.coral)
+                                    .frame(minWidth: 84)
+                                Button { cycleCoop(1) } label: {
+                                    Image(systemName: "chevron.right.circle.fill").font(.title3).foregroundStyle(SwitchTheme.coral)
+                                }.buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(SwitchTheme.coral.opacity(0.10), in: Capsule())
                         }
                     }
                     .padding(14)
-                    .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 14))
-                    .onChange(of: coopEnabled) { _, on in
-                        if on && coopSlot < 0 {
-                            coopSlot = users.first(where: { $0.slot != (users[safe: selectedIdx]?.slot ?? 0) })?.slot ?? -1
-                        }
-                    }
+                    .background(coopFocused ? SwitchTheme.cyan.opacity(0.08) : SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(coopFocused ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: coopFocused ? 3 : 1))
                 }
 
-                if addingUser {
-                    Text("Use the on-screen keyboard to enter a new user nickname.")
-                        .font(.caption).foregroundStyle(SwitchTheme.cyanDeep)
-                }
                 if let err = userError {
                     Text(err).font(.caption.weight(.semibold)).foregroundStyle(SwitchTheme.coral)
                 }
 
                 HStack(spacing: 14) {
+                    let backFocused = (focusSection == 2 && focusedActionBtn == 0)
+                    let startFocused = (focusSection == 2 && focusedActionBtn == 1)
                     Button(action: onCancel) {
                         Text("Back (B)")
                             .font(.headline)
                             .foregroundStyle(SwitchTheme.ink)
                             .padding(.horizontal, 22).padding(.vertical, 13)
                             .background(SwitchTheme.surfaceAlt, in: Capsule())
+                            .overlay(Capsule().stroke(backFocused ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
                     }
                     .buttonStyle(.plain)
 
                     Spacer()
 
-                    Button {
-                        let p1 = users[safe: selectedIdx]?.slot ?? 0
-                        let p2 = (coopEnabled && coopSlot != p1) ? coopSlot : -1
-                        onStart(p1, p2)
-                    } label: {
+                    Button { startSelected() } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "play.fill")
                             Text("Start Software (A)")
@@ -2030,12 +2485,13 @@ private struct SwitchUserSelectorOverlay: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 28).padding(.vertical, 13)
                         .background(SwitchTheme.cyan, in: Capsule())
+                        .overlay(Capsule().stroke(startFocused ? SwitchTheme.ink : Color.clear, lineWidth: 3))
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(28)
-            .frame(maxWidth: 680)
+            .frame(maxWidth: 700)
             .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(SwitchTheme.border, lineWidth: 1))
             .shadow(color: .black.opacity(0.25), radius: 30, y: 12)
@@ -2043,13 +2499,13 @@ private struct SwitchUserSelectorOverlay: View {
         .overlay {
             if addingUser {
                 SwitchOnScreenKeyboardOverlay(
-                    title: "Add New User",
-                    subtitle: "Enter a local profile nickname (max 32 characters).",
+                    title: "Create New User",
+                    subtitle: "Choose a nickname for this local Switch profile (max 32 characters).",
                     placeholder: "Player nickname",
                     initialText: newUserName,
                     maxChars: 32,
                     pad: pad,
-                    onCancel: { addingUser = false; newUserName = ""; userError = nil },
+                    onCancel: { addingUser = false },
                     onDone: { entered in
                         newUserName = entered
                         createUser()
@@ -2061,28 +2517,88 @@ private struct SwitchUserSelectorOverlay: View {
         .onReceive(pad.commands) { cmd in
             guard !addingUser else { return }
             switch cmd {
-            case .left:
-                selectedIdx = max(0, selectedIdx - 1)
-            case .right:
-                selectedIdx = min(max(0, users.count - 1), selectedIdx + 1)
-            case .secondaryX:
-                if users.count > 1 { coopEnabled.toggle() }
-            case .secondaryY:
-                if users.count < AccountUsers.maxUsers { addingUser = true }
             case .back:
                 onCancel()
+            case .up:
+                if focusSection == 2 { focusSection = users.count > 1 ? 1 : 0 }
+                else if focusSection == 1 { focusSection = 0 }
+            case .down:
+                if focusSection == 0 { focusSection = users.count > 1 ? 1 : 2 }
+                else if focusSection == 1 { focusSection = 2 }
+            case .left:
+                if focusSection == 0 {
+                    focusedAvatarIdx = max(0, focusedAvatarIdx - 1)
+                    if focusedAvatarIdx < users.count { selectedIdx = focusedAvatarIdx; fixCoopSelection() }
+                    scrollTick += 1
+                } else if focusSection == 1 && coopEnabled {
+                    cycleCoop(-1)
+                } else if focusSection == 2 {
+                    focusedActionBtn = 0
+                }
+            case .right:
+                if focusSection == 0 {
+                    focusedAvatarIdx = min(maxAvatarIdx, focusedAvatarIdx + 1)
+                    if focusedAvatarIdx < users.count { selectedIdx = focusedAvatarIdx; fixCoopSelection() }
+                    scrollTick += 1
+                } else if focusSection == 1 && coopEnabled {
+                    cycleCoop(1)
+                } else if focusSection == 2 {
+                    focusedActionBtn = 1
+                }
+            case .secondaryX:
+                if users.count > 1 { coopEnabled.toggle(); fixCoopSelection() }
+            case .secondaryY:
+                if canAddUser { addingUser = true }
             case .confirm:
-                let p1 = users[safe: selectedIdx]?.slot ?? 0
-                let p2 = (coopEnabled && coopSlot != p1) ? coopSlot : -1
-                onStart(p1, p2)
+                if focusSection == 0 {
+                    if focusedAvatarIdx == users.count && canAddUser {
+                        addingUser = true
+                    } else {
+                        selectedIdx = min(focusedAvatarIdx, max(0, users.count - 1))
+                        fixCoopSelection()
+                        startSelected()
+                    }
+                } else if focusSection == 1 {
+                    coopEnabled.toggle()
+                    fixCoopSelection()
+                } else {
+                    if focusedActionBtn == 0 { onCancel() } else { startSelected() }
+                }
             default: break
             }
         }
     }
 
+    private func startSelected() {
+        let p1 = users[safe: selectedIdx]?.slot ?? 0
+        let p2 = (coopEnabled && coopSlot != p1) ? coopSlot : -1
+        onStart(p1, p2)
+    }
+
+    private func fixCoopSelection() {
+        let cands = coopCandidates
+        if coopEnabled {
+            if !cands.contains(where: { $0.slot == coopSlot }) {
+                coopSlot = cands.first?.slot ?? -1
+            }
+        } else if coopSlot == (users[safe: selectedIdx]?.slot ?? -1) {
+            coopSlot = -1
+        }
+    }
+
+    private func cycleCoop(_ delta: Int) {
+        let cands = coopCandidates
+        guard !cands.isEmpty else { coopSlot = -1; return }
+        let idx = cands.firstIndex(where: { $0.slot == coopSlot }) ?? 0
+        coopSlot = cands[(idx + delta + cands.count) % cands.count].slot
+    }
+
     private func reloadUsers() {
         users = AccountUsers.list().users
         if selectedIdx >= users.count { selectedIdx = 0 }
+        focusedAvatarIdx = selectedIdx
+        scrollTick += 1
+        fixCoopSelection()
     }
 
     private func createUser() {
@@ -2094,6 +2610,8 @@ private struct SwitchUserSelectorOverlay: View {
             userError = nil
             reloadUsers()
             selectedIdx = max(0, users.count - 1)
+            focusedAvatarIdx = selectedIdx
+            scrollTick += 1
         } else {
             userError = "Could not create user (max 8 users, valid UTF-8 name)."
         }
@@ -2170,6 +2688,206 @@ private struct SwitchPowerMenuOverlay: View {
             case .confirm:
                 if focusedBtn == 1 { onShutdown() } else { onCancel() }
             default: break
+            }
+        }
+    }
+}
+
+
+// MARK: - Add Game Source Choice Overlay (External Drive vs Full Copy)
+
+private struct SwitchImportChoiceOverlay: View {
+    @ObservedObject var pad: SwitchitupPadNavigator
+    let onCancel: () -> Void
+    let onAddExternal: () -> Void
+    let onImportInternal: () -> Void
+
+    @State private var focusedIdx: Int = 0
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.55).ignoresSafeArea().onTapGesture { onCancel() }
+            VStack(spacing: 16) {
+                Text("Add a Converted Game (.swpkg)")
+                    .font(.system(.title2, design: .rounded).weight(.bold))
+                Text("Play directly from a USB drive, SSD, or microSD card reader, or copy the package onto your iPad.")
+                    .font(.subheadline).foregroundStyle(SwitchTheme.muted).multilineTextAlignment(.center)
+
+                Button(action: onAddExternal) {
+                    HStack(spacing: 14) {
+                        Image(systemName: "externaldrive.fill").font(.title2).foregroundStyle(.white)
+                            .frame(width: 44, height: 44).background(SwitchTheme.cyanDeep, in: Circle())
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Play from External Drive (In Place)").font(.headline).foregroundStyle(SwitchTheme.ink)
+                            Text("Reads large romfs.img & shaders directly from USB/microSD. Copies only small game code to iPad.")
+                                .font(.caption).foregroundStyle(SwitchTheme.muted)
+                        }
+                        Spacer()
+                    }
+                    .padding(14)
+                    .background(focusedIdx == 0 ? SwitchTheme.cyan.opacity(0.12) : SwitchTheme.surfaceAlt, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(focusedIdx == 0 ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focusedIdx == 0 ? 3 : 1))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onImportInternal) {
+                    HStack(spacing: 14) {
+                        Image(systemName: "tray.and.arrow.down.fill").font(.title2).foregroundStyle(.white)
+                            .frame(width: 44, height: 44).background(SwitchTheme.mint, in: Circle())
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Import to iPad Storage (Full Copy / .swupd)").font(.headline).foregroundStyle(SwitchTheme.ink)
+                            Text("Copies the full .swpkg package onto your iPad, or applies an update/DLC (.swupd).")
+                                .font(.caption).foregroundStyle(SwitchTheme.muted)
+                        }
+                        Spacer()
+                    }
+                    .padding(14)
+                    .background(focusedIdx == 1 ? SwitchTheme.cyan.opacity(0.12) : SwitchTheme.surfaceAlt, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(focusedIdx == 1 ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focusedIdx == 1 ? 3 : 1))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onCancel) {
+                    Text("Cancel (B)")
+                        .font(.headline).foregroundStyle(SwitchTheme.ink)
+                        .frame(maxWidth: .infinity).padding(.vertical, 12)
+                        .background(SwitchTheme.bg, in: Capsule())
+                        .overlay(Capsule().stroke(focusedIdx == 2 ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focusedIdx == 2 ? 3 : 1))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(28)
+            .frame(maxWidth: 560)
+            .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).stroke(SwitchTheme.border, lineWidth: 1))
+            .shadow(color: .black.opacity(0.25), radius: 28, y: 12)
+        }
+        .onReceive(pad.commands) { cmd in
+            switch cmd {
+            case .back: onCancel()
+            case .up: focusedIdx = max(0, focusedIdx - 1)
+            case .down: focusedIdx = min(2, focusedIdx + 1)
+            case .confirm:
+                if focusedIdx == 0 { onAddExternal() }
+                else if focusedIdx == 1 { onImportInternal() }
+                else { onCancel() }
+            default: break
+            }
+        }
+    }
+}
+
+// MARK: - Generic Controller-Navigable Confirmation Overlay
+
+private struct SwitchConfirmOverlay: View {
+    let title: String
+    let message: String
+    let confirmLabel: String
+    let isDestructive: Bool
+    @ObservedObject var pad: SwitchitupPadNavigator
+    let onCancel: () -> Void
+    let onConfirm: () -> Void
+
+    @State private var focusedBtn: Int = 0
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.55).ignoresSafeArea().onTapGesture { onCancel() }
+            VStack(spacing: 18) {
+                Text(title).font(.system(.title2, design: .rounded).weight(.bold))
+                Text(message).font(.subheadline).foregroundStyle(SwitchTheme.muted).multilineTextAlignment(.center)
+                HStack(spacing: 14) {
+                    Button(action: onCancel) {
+                        Text("Cancel (B)")
+                            .font(.headline).foregroundStyle(SwitchTheme.ink)
+                            .frame(maxWidth: .infinity).padding(.vertical, 13)
+                            .background(SwitchTheme.surfaceAlt, in: Capsule())
+                            .overlay(Capsule().stroke(focusedBtn == 0 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: onConfirm) {
+                        Text(confirmLabel)
+                            .font(.headline.weight(.bold)).foregroundStyle(.white)
+                            .frame(maxWidth: .infinity).padding(.vertical, 13)
+                            .background(isDestructive ? SwitchTheme.coral : SwitchTheme.cyan, in: Capsule())
+                            .overlay(Capsule().stroke(focusedBtn == 1 ? SwitchTheme.ink : Color.clear, lineWidth: 3))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(28)
+            .frame(maxWidth: 520)
+            .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).stroke(SwitchTheme.border, lineWidth: 1))
+            .shadow(color: .black.opacity(0.25), radius: 28, y: 12)
+        }
+        .onReceive(pad.commands) { cmd in
+            switch cmd {
+            case .back: onCancel()
+            case .left, .up: focusedBtn = 0
+            case .right, .down: focusedBtn = 1
+            case .confirm: if focusedBtn == 0 { onCancel() } else { onConfirm() }
+            default: break
+            }
+        }
+    }
+}
+
+// MARK: - Safe Game Move Progress Overlay (with Cancel on B)
+
+private struct SwitchMoveProgressOverlay: View {
+    let progress: SwitchGameMoveProgress
+    @ObservedObject var pad: SwitchitupPadNavigator
+    let onCancel: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.65).ignoresSafeArea()
+            VStack(spacing: 16) {
+                Text(progress.directionLabel)
+                    .font(.system(.title2, design: .rounded).weight(.bold))
+                Text(progress.gameName)
+                    .font(.headline).foregroundStyle(SwitchTheme.cyanDeep)
+                ProgressView(value: progress.fraction)
+                    .tint(SwitchTheme.cyan)
+                    .scaleEffect(y: 1.8)
+                    .padding(.vertical, 4)
+                HStack {
+                    Text(progress.phase).font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if progress.totalBytes > 0 {
+                        Text("\(SwitchLibraryStore.formatBytes(progress.bytesCopied)) / \(SwitchLibraryStore.formatBytes(progress.totalBytes)) (\(Int(round(progress.fraction * 100)))%)")
+                            .font(.caption.monospacedDigit()).foregroundStyle(SwitchTheme.muted)
+                    }
+                }
+                if !progress.currentFile.isEmpty {
+                    Text(progress.currentFile)
+                        .font(.caption.monospaced()).foregroundStyle(SwitchTheme.muted)
+                        .lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Text("Keep your external drive connected. If anything fails or you cancel, your original game, saves, and pipeline cache stay untouched.")
+                    .font(.caption).foregroundStyle(SwitchTheme.muted).multilineTextAlignment(.center)
+                Button(action: onCancel) {
+                    Text(progress.canCancel ? "Cancel Move (B)" : "Finishing…")
+                        .font(.headline).foregroundStyle(.white)
+                        .frame(maxWidth: .infinity).padding(.vertical, 12)
+                        .background(progress.canCancel ? SwitchTheme.coral : SwitchTheme.muted, in: Capsule())
+                        .overlay(Capsule().stroke(progress.canCancel ? SwitchTheme.ink : Color.clear, lineWidth: 2))
+                }
+                .disabled(!progress.canCancel)
+                .buttonStyle(.plain)
+            }
+            .padding(28)
+            .frame(maxWidth: 540)
+            .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).stroke(SwitchTheme.border, lineWidth: 1))
+            .shadow(color: .black.opacity(0.25), radius: 28, y: 12)
+        }
+        .onReceive(pad.commands) { cmd in
+            if progress.canCancel && (cmd == .back || cmd == .confirm) {
+                onCancel()
             }
         }
     }

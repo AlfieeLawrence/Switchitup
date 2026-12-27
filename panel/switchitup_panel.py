@@ -530,10 +530,12 @@ def run_convert_job(payload: dict) -> str:
 
 
 PUSH_HELPER_PY = r"""
-import asyncio, inspect, sys
+import asyncio, inspect, sys, time
 from pathlib import Path
 from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.services.house_arrest import HouseArrestService
+
+CHUNK = 4 * 1024 * 1024
 
 async def maybe(x):
     return await x if inspect.isawaitable(x) else x
@@ -550,6 +552,47 @@ async def ensure_dir(ha, remote_dir):
             except Exception:
                 pass
 
+async def send_file(ha, local: Path, remote: str, rel: str):
+    size = local.stat().st_size
+    offset = 0
+    if hasattr(ha, "exists") and await maybe(ha.exists(remote)):
+        st = await maybe(ha.stat(remote))
+        rsize = int(st.get("st_size", -1)) if isinstance(st, dict) else -1
+        if rsize == size:
+            print(f"  -> {rel} (already complete, {size:,} bytes)", flush=True)
+            return
+        if 0 < rsize < size and hasattr(ha, "fopen"):
+            offset = rsize
+            print(f"  -> {rel} (resuming from {offset:,}/{size:,} bytes)", flush=True)
+    if hasattr(ha, "fopen") and hasattr(ha, "fwrite") and hasattr(ha, "fclose"):
+        mode = "a" if offset else "w"
+        h = await maybe(ha.fopen(remote, mode))
+        sent = offset
+        t0 = time.time()
+        last = t0
+        try:
+            with open(local, "rb") as f:
+                f.seek(offset)
+                while True:
+                    buf = f.read(CHUNK)
+                    if not buf:
+                        break
+                    await maybe(ha.fwrite(h, buf))
+                    sent += len(buf)
+                    now = time.time()
+                    if size >= 32 * 1024 * 1024 and now - last >= 10:
+                        rate = (sent - offset) / max(now - t0, 1e-6) / 1e6
+                        pct = (100.0 * sent / size) if size else 100.0
+                        print(f"     {rel}: {sent:,}/{size:,} ({pct:.1f}%) {rate:.1f} MB/s", flush=True)
+                        last = now
+        finally:
+            await maybe(ha.fclose(h))
+        print(f"  -> {rel} ({sent:,} bytes)", flush=True)
+    else:
+        data = local.read_bytes()
+        await maybe(ha.set_file_contents(remote, data))
+        print(f"  -> {rel} ({len(data):,} bytes)", flush=True)
+
 async def main():
     local_dir = Path(sys.argv[1])
     host_bundle = sys.argv[2]
@@ -561,14 +604,12 @@ async def main():
         await maybe(ha.connect())
     await ensure_dir(ha, remote_root)
     files = sorted(f for f in local_dir.rglob("*") if f.is_file())
-    print(f"Pushing {len(files)} files to {host_bundle} :: {remote_root}")
+    print(f"Pushing {len(files)} files to {host_bundle} :: {remote_root}", flush=True)
     for f in files:
         rel = f.relative_to(local_dir).as_posix()
         rpath = f"{remote_root}/{rel}"
         await ensure_dir(ha, rpath.rsplit("/", 1)[0])
-        data = f.read_bytes()
-        await maybe(ha.set_file_contents(rpath, data))
-        print(f"  -> {rel} ({len(data):,} bytes)")
+        await send_file(ha, f, rpath, rel)
     verified = 0
     for f in files:
         rel = f.relative_to(local_dir).as_posix()
@@ -578,7 +619,7 @@ async def main():
         if rsize != f.stat().st_size:
             raise RuntimeError(f"Verification mismatch for {rpath}: local={f.stat().st_size} remote={rsize}")
         verified += 1
-    print(f"VERIFIED: {verified}/{len(files)} files match byte-for-byte at {remote_root}")
+    print(f"VERIFIED: {verified}/{len(files)} files match byte-for-byte at {remote_root}", flush=True)
 
 asyncio.run(main())
 """
@@ -600,8 +641,11 @@ def run_push_job(payload: dict) -> str:
             title_id = (json.loads(mfile.read_text(encoding="utf-8")).get("title_id") or title_id).upper()
         except Exception:
             pass
-    sub = "Updates" if src.suffix == ".swupd" else "Games"
-    remote_target = f"{remote_docs}/{sub}/{title_id}/{src.name}"
+    if src.suffix == ".swupd":
+        remote_target = f"{remote_docs}/Updates/{title_id}/{src.name}"
+    else:
+        # Switchitup expects manifest.json directly inside Documents/Games/<TitleID>/
+        remote_target = f"{remote_docs}/Games/{title_id}"
 
     def work(append) -> bool:
         pmd3, py = find_pymobiledevice3()
@@ -616,6 +660,49 @@ def run_push_job(payload: dict) -> str:
         return False
 
     return start_job(f"Push {folder} -> iPad", work)
+
+
+def run_copy_external_job(payload: dict) -> str:
+    folder = payload.get("folder", "")
+    dest_root_str = (payload.get("dest_dir") or "").strip()
+    src = (PKG_DIR / folder).resolve()
+    if not src.is_dir() or src.parent != PKG_DIR.resolve():
+        raise ValueError("Package folder not found.")
+    if not dest_root_str:
+        raise ValueError("Destination folder on external drive is required.")
+    dest_root = Path(dest_root_str).resolve()
+    if not dest_root.is_dir():
+        raise ValueError(f"Destination folder does not exist: {dest_root}")
+
+    def work(append) -> bool:
+        dst = dest_root / src.name
+        files = sorted(f for f in src.rglob("*") if f.is_file())
+        total = sum(f.stat().st_size for f in files)
+        usage = shutil.disk_usage(dest_root)
+        if usage.free < total + 64 * 1024 * 1024:
+            append(f"Not enough free space on {dest_root}: needs {total / 1e9:.2f} GB, only {usage.free / 1e9:.2f} GB free.")
+            return False
+        append(f"Copying {len(files)} files ({total / 1e9:.2f} GB) to {dst}...")
+        dst.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            rel = f.relative_to(src)
+            target = dst / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(f, "rb") as rf, open(target, "wb") as wf:
+                while True:
+                    buf = rf.read(4 * 1024 * 1024)
+                    if not buf:
+                        break
+                    wf.write(buf)
+            if target.stat().st_size != f.stat().st_size:
+                append(f"Verification mismatch for {rel}!")
+                return False
+            append(f"  -> {rel.as_posix()} ({f.stat().st_size:,} bytes)")
+        append(f"VERIFIED: {len(files)} files copied to {dst}.")
+        append("Plug the USB drive or microSD card reader into your iPad, open Switchitup, select Add Game -> Play from External Drive, and pick this .swpkg folder.")
+        return True
+
+    return start_job(f"Copy {folder} -> External Drive", work)
 
 
 def run_build_ipa_job(payload: dict) -> str:
@@ -868,7 +955,7 @@ async function refreshPackages() {
   el.innerHTML = list.map(function(p) {
     return "<div class=\"pkg\"><div class=\"meta\"><h3>" + p.name + " <span style=\"font-size:12px;color:var(--muted);font-weight:500;\">(" + (p.kind === "update" ? "Update/DLC" : "Game") + " · v" + p.version + ")</span></h3>" +
       "<p>" + p.title_id + " · " + p.size_mb + " MB · " + (p.has_dylib ? "ARM64 dylib ready" : "Metadata / overlay") + " · " + p.folder + "</p></div>" +
-      "<div class=\"actions\"><button onclick=\"pushPkg('" + p.folder + "')\">Push &amp; Verify on iPad</button><button class=\"danger\" onclick=\"delPkg('" + p.folder + "')\">Delete</button></div></div>";
+      "<div class=\"actions\"><button onclick=\"pushPkg('" + p.folder + "')\">Push &amp; Verify on iPad</button><button onclick=\"copyExternal('" + p.folder + "')\">Copy to External Drive…</button><button class=\"danger\" onclick=\"delPkg('" + p.folder + "')\">Delete</button></div></div>";
   }).join("");
 }
 function watchJob(jid) {
@@ -903,6 +990,12 @@ async function pushPkg(folder) {
     remote_docs: c ? c.remote_docs : "Documents", udid: activeUdid
   });
   if (r.job_id) watchJob(r.job_id); else alert(r.error || "Push failed");
+}
+async function copyExternal(folder) {
+  const b = await api("/api/browse?mode=dir");
+  if (!b.path) return;
+  const r = await api("/api/copy_external", { folder: folder, dest_dir: b.path });
+  if (r.job_id) watchJob(r.job_id); else alert(r.error || "Copy failed");
 }
 async function delPkg(folder) {
   if (!confirm("Delete converted package " + folder + " from PC?")) return;
@@ -971,6 +1064,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json({"job_id": run_convert_job(payload)})
             elif self.path == "/api/push":
                 self._json({"job_id": run_push_job(payload)})
+            elif self.path == "/api/copy_external":
+                self._json({"job_id": run_copy_external_job(payload)})
             elif self.path == "/api/build_ipa":
                 self._json({"job_id": run_build_ipa_job(payload)})
             elif self.path == "/api/delete":

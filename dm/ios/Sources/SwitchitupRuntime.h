@@ -19,6 +19,32 @@ extern "C" {
 // Returns 1 on success, 0 on failure (human-readable reason written to err_out).
 int sw_launch_game_package(const char *pkg_dir, const char *title_id, char *err_out, size_t err_cap);
 
+// Extended launcher supporting external storage (USB drives, SSDs, microSD cards):
+//   local_pkg_dir: local container folder holding signed code/game.dylib and small dm/ metadata
+//   data_pkg_dir:  folder holding large romfs.img, msl/, and optional pso/ (on external drive for external games)
+//   is_external:   true when data_pkg_dir lives on external storage
+//   cache_on_external: when is_external is true, store per-game pipeline cache on the external drive instead of iPad
+int sw_launch_game_package_ex(const char *local_pkg_dir,
+                              const char *data_pkg_dir,
+                              const char *title_id,
+                              bool is_external,
+                              bool cache_on_external,
+                              char *err_out,
+                              size_t err_cap);
+
+// Called by hle_fs.c if an active external game hits a disconnect I/O error during play.
+void sw_notify_external_io_error(int err_no);
+
+// Resolve the active per-game pipeline cache directory (on iPad by default, or on external drive if enabled).
+void sw_pipeline_cache_dir_for_title(const char *title_id,
+                                     const char *external_data_dir,
+                                     bool cache_on_external,
+                                     char *out,
+                                     size_t out_cap);
+
+// First-launch pipeline preparation: defer remaining preparation to low-priority background work and start gameplay now.
+void dm_pso_prepare_defer_to_bg(void);
+
 // Returns 1 if a game session is currently active (running or suspended), writing its title_id to out.
 int sw_active_title_id(char *out, size_t cap);
 
