@@ -1138,7 +1138,15 @@ void sw_pad_profile_reload(void) {
         prof.swapSticks = [d boolForKey:[p stringByAppendingString:@"swapSticks"]] ? 1 : 0;
         for (int b = 0; b < 8; b++) {
             NSString *v = [d stringForKey:[p stringByAppendingString:btnKeys[b]]];
-            prof.mapBit[b] = sw_name_to_bit(v, kSwSrcBits[b]);
+            int fallback = kSwSrcBits[b];
+            // Xbox defaults: A<->B and X<->Y. A saved mapping is used as stored, so an already-swapped profile is not swapped again.
+            if (i == 4 && v.length == 0) {
+                if (b == 0) fallback = B_B;
+                else if (b == 1) fallback = B_A;
+                else if (b == 2) fallback = B_Y;
+                else if (b == 3) fallback = B_X;
+            }
+            prof.mapBit[b] = sw_name_to_bit(v, fallback);
         }
         g_sw_profiles[i] = prof;
     }
@@ -1223,8 +1231,11 @@ static void sw_report_combined_split(GCController *c, GCExtendedGamepad *g) {
     if (g.leftTrigger.isPressed)  m1 |= 1ull << B_R;
     if (g.buttonOptions && g.buttonOptions.isPressed) m1 |= 1ull << B_PLUS;
     if (g.leftThumbstickButton && g.leftThumbstickButton.isPressed) m1 |= 1ull << B_LS;
-    float p1x =  g.leftThumbstick.yAxis.value;
-    float p1y = -g.leftThumbstick.xAxis.value;
+    // Left Joy-Con is held a quarter turn the opposite way from the right (top to the left).
+    // The right half's corrected sideways stick is (+y, -x); the left half is the opposite turn: (-y, +x).
+    // (+y, -x) on the left is 180 degrees off, which only shows when both halves are connected as the combined pair.
+    float p1x = -g.leftThumbstick.yAxis.value;
+    float p1y =  g.leftThumbstick.xAxis.value;
     float z1x = 0, z1y = 0;
     sw_apply_pad_profile(0, &m1, &p1x, &p1y, &z1x, &z1y);
 

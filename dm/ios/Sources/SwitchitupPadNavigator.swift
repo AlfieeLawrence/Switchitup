@@ -139,7 +139,7 @@ final class SwitchitupPadNavigator: ObservableObject {
             if isCombinedJC && isSplit {
                 // Split combined Joy-Con in menus:
                 // Player 1: Left Joy-Con (-) held horizontally (verified working)
-                g.leftThumbstick.valueChangedHandler = { [weak self] _, x, y in self?.emitDirection(y, -x, style: .joyConL) }
+                g.leftThumbstick.valueChangedHandler = { [weak self] _, x, y in self?.emitDirection(-y, x, style: .joyConL) }
                 g.dpad.up.pressedChangedHandler    = { [weak self] _, _, down in if down { self?.emitMappedButton("A", style: .joyConL) } }
                 g.dpad.right.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emitMappedButton("B", style: .joyConL) } }
                 g.dpad.left.pressedChangedHandler  = { [weak self] _, _, down in if down { self?.emitMappedButton("X", style: .joyConL) } }

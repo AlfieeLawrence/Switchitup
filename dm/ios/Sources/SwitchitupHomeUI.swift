@@ -163,6 +163,13 @@ struct SwitchitupRootView: View {
             SwitchIconCache.shared.clearAll()
         }
         .onReceive(pad.commands) { handlePadCommand($0) }
+        .onChange(of: pickingPackageFolder) { _, open in
+            if open {
+                SwitchImportBrowser.showCancel { pickingPackageFolder = false }
+            } else {
+                SwitchImportBrowser.hideCancel()
+            }
+        }
         .fileImporter(isPresented: $pickingPackageFolder, allowedContentTypes: [.folder], allowsMultipleSelection: false) { res in
             if case .success(let urls) = res, let url = urls.first {
                 library.importPackageFolder(from: url)
@@ -246,6 +253,7 @@ struct SwitchitupRootView: View {
     // MARK: - Home Screen Library (Carousel + Pure-Icon Dock)
 
     private var homeCarouselView: some View {
+        ZStack(alignment: .bottom) {
         VStack(spacing: 22) {
             if let banner = library.statusBanner {
                 HStack {
@@ -334,9 +342,13 @@ struct SwitchitupRootView: View {
                 }
             }
 
-            // Floating Switch-style Dock — PURE ICONS inside circles (zero abbreviated text!)
-            dockBar
-            Spacer(minLength: 8)
+            // Reserve room so the carousel does not sit under the dock pinned to the bottom.
+            Color.clear.frame(height: 118)
+        }
+        // Pin the pill dock to the bottom of the home area, just above the footer.
+        // A spacer under the dock previously shared leftover height and kept it higher.
+        dockBar
+            .padding(.bottom, 2)
         }
     }
 
@@ -858,6 +870,14 @@ struct SwitchitupRootView: View {
     private func handlePadCommand(_ cmd: SwitchPadCommand) {
         if case .screenshot = cmd {
             front_screenshot_take()
+            return
+        }
+        if pickingPackageFolder {
+            if case .back = cmd {
+                pickingPackageFolder = false
+                SwitchImportBrowser.dismissPresentedPicker()
+                SwitchImportBrowser.hideCancel()
+            }
             return
         }
         if case .home = cmd {

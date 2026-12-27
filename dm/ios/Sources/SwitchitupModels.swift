@@ -511,10 +511,22 @@ struct SwitchControllerProfile: Equatable {
     var mapZL: String = "ZL"
     var mapZR: String = "ZR"
 
+    static func defaults(for style: SwitchPadStyle) -> SwitchControllerProfile {
+        var r = SwitchControllerProfile()
+        if style == .xbox {
+            // Xbox default matches the mapping Alfie saved: positional A/B and X/Y swapped.
+            r.mapA = "B"
+            r.mapB = "A"
+            r.mapX = "Y"
+            r.mapY = "X"
+        }
+        return r
+    }
+
     static func load(for style: SwitchPadStyle) -> SwitchControllerProfile {
         let d = UserDefaults.standard
         let p = "sw.pad.profile.\(style.rawValue)."
-        var r = SwitchControllerProfile()
+        var r = defaults(for: style)
         r.invertLX = d.bool(forKey: p + "invertLX")
         r.invertLY = d.bool(forKey: p + "invertLY")
         r.invertRX = d.bool(forKey: p + "invertRX")
@@ -551,7 +563,7 @@ struct SwitchControllerProfile: Equatable {
     }
 
     static func resetToDefaults(for style: SwitchPadStyle) -> SwitchControllerProfile {
-        let def = SwitchControllerProfile()
+        let def = defaults(for: style)
         def.save(for: style)
         return def
     }
