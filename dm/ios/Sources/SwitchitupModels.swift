@@ -1,0 +1,493 @@
+// SwitchitupModels.swift: Lightweight library, icon cache (<16 MB), per-game settings,
+// virtual amiibo store, and controller inventory. Designed for <1 GB menu RAM and ZERO
+// background work during gameplay (all observers/caches release on game launch/resume).
+import Foundation
+import SwiftUI
+import UIKit
+import ImageIO
+import GameController
+import Combine
+
+// MARK: - Bounded Downsampled Icon Cache (keeps menu RAM low)
+
+final class SwitchIconCache {
+    static let shared = SwitchIconCache()
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 16
+        c.totalCostLimit = 16 * 1024 * 1024   // 16 MB hard cap
+        return c
+    }()
+
+    func image(at url: URL?, maxPixelSize: CGFloat = 384) -> UIImage? {
+        guard let url else { return nil }
+        let key = "(url.path)#(Int(maxPixelSize))" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let img = UIImage(cgImage: cg)
+        let cost = cg.bytesPerRow * cg.height
+        cache.setObject(img, forKey: key, cost: cost)
+        return img
+    }
+
+    func clearAll() { cache.removeAllObjects() }
+}
+
+// MARK: - Game Package (.swpkg) & Update (.swupd) Models
+
+struct SwitchGameManifest: Codable {
+    let title_id: String
+    let name: String
+    let publisher: String?
+    let version: String?
+    let icon: String?
+    let romfs_marker: String?
+    let modules: [String]?
+}
+
+struct SwitchUpdateManifest: Codable {
+    let title_id: String
+    let version: String
+    let kind: String?   // "update" or "dlc"
+    let notes: String?
+}
+
+struct SwitchGamePackage: Identifiable, Hashable {
+    let titleID: String
+    let name: String
+    let publisher: String
+    let version: String
+    let directoryURL: URL
+    let iconURL: URL?
+    let hasDylib: Bool
+    let hasRomFS: Bool
+    let isLegacyEmbedded: Bool
+
+    var id: String { titleID }
+}
+
+final class SwitchLibraryStore: ObservableObject {
+    @Published var games: [SwitchGamePackage] = []
+    @Published var statusBanner: String?
+
+    static var docsURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+    }
+    static var gamesRootURL: URL {
+        docsURL.appendingPathComponent("Games", isDirectory: true)
+    }
+
+    func reload() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: Self.gamesRootURL, withIntermediateDirectories: true)
+        var found: [SwitchGamePackage] = []
+
+        if let entries = try? fm.contentsOfDirectory(at: Self.gamesRootURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            for dir in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
+                if let pkg = parsePackage(at: dir) { found.append(pkg) }
+            }
+        }
+
+        // Backward compatibility: if running as a single-game embedded build, expose the bundled game as a tile
+        if !sw_is_universal_app(), found.isEmpty {
+            let name = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? "Game"
+            let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0"
+            let pub = LauncherPublisher.read() ?? "Nintendo"
+            let bundledIcon = Bundle.main.resourceURL?.appendingPathComponent("dm/game_icon.png")
+            let iconURL = (bundledIcon != nil && fm.fileExists(atPath: bundledIcon!.path)) ? bundledIcon : nil
+            found.append(SwitchGamePackage(
+                titleID: "EMBEDDED",
+                name: name,
+                publisher: pub,
+                version: ver,
+                directoryURL: Bundle.main.bundleURL,
+                iconURL: iconURL,
+                hasDylib: true,
+                hasRomFS: true,
+                isLegacyEmbedded: true
+            ))
+        }
+
+        self.games = found
+    }
+
+    private func parsePackage(at dir: URL) -> SwitchGamePackage? {
+        let fm = FileManager.default
+        let manifestURL = dir.appendingPathComponent("manifest.json")
+        guard let data = try? Data(contentsOf: manifestURL),
+              let m = try? JSONDecoder().decode(SwitchGameManifest.self, from: data) else {
+            return nil
+        }
+        let iconName = m.icon ?? "icon.png"
+        let iconCandidate = dir.appendingPathComponent(iconName)
+        let iconURL = fm.fileExists(atPath: iconCandidate.path) ? iconCandidate : nil
+        let dylibURL = dir.appendingPathComponent("code/game.dylib")
+        let fwDylib = Bundle.main.privateFrameworksURL?.appendingPathComponent("swgame_(m.title_id).dylib")
+        let hasDylib = fm.fileExists(atPath: dylibURL.path) || (fwDylib.map { fm.fileExists(atPath: $0.path) } ?? false)
+        let hasRomFS = fm.fileExists(atPath: dir.appendingPathComponent("romfs.img").path)
+            || fm.fileExists(atPath: dir.appendingPathComponent("romfs").path)
+            || fm.fileExists(atPath: Self.docsURL.appendingPathComponent("romfs.img").path)
+        return SwitchGamePackage(
+            titleID: m.title_id,
+            name: m.name,
+            publisher: m.publisher ?? "Nintendo",
+            version: m.version ?? "1.0.0",
+            directoryURL: dir,
+            iconURL: iconURL,
+            hasDylib: hasDylib,
+            hasRomFS: hasRomFS,
+            isLegacyEmbedded: false
+        )
+    }
+
+    /// Imports either a full game package (.swpkg folder) or an update/DLC package (.swupd folder)
+    /// into Documents/Games/<TitleID>/, preserving Documents/Saves/<TitleID>/ and all per-game settings.
+    func importPackageFolder(from pickedURL: URL) {
+        let scoped = pickedURL.startAccessingSecurityScopedResource()
+        defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
+        let fm = FileManager.default
+
+        // Check if this is an update/DLC package (.swupd)
+        let updURL = pickedURL.appendingPathComponent("update_manifest.json")
+        if let data = try? Data(contentsOf: updURL),
+           let upd = try? JSONDecoder().decode(SwitchUpdateManifest.self, from: data) {
+            let target = Self.gamesRootURL.appendingPathComponent(upd.title_id, isDirectory: true)
+            guard fm.fileExists(atPath: target.path) else {
+                statusBanner = "Base game (upd.title_id) is not installed yet. Import the base game first."
+                return
+            }
+            mergeDirectory(from: pickedURL, to: target, skipNames: ["update_manifest.json"])
+            // Update version in base manifest.json if present
+            let baseManifestURL = target.appendingPathComponent("manifest.json")
+            if let bdata = try? Data(contentsOf: baseManifestURL),
+               var dict = (try? JSONSerialization.jsonObject(with: bdata)) as? [String: Any] {
+                if (upd.kind ?? "update") == "update" { dict["version"] = upd.version }
+                if let out = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) {
+                    try? out.write(to: baseManifestURL)
+                }
+            }
+            statusBanner = "Applied (upd.kind ?? "update") v(upd.version) to (upd.title_id). Saves & settings preserved."
+            reload()
+            return
+        }
+
+        // Otherwise full game package (.swpkg)
+        let manURL = pickedURL.appendingPathComponent("manifest.json")
+        guard let data = try? Data(contentsOf: manURL),
+              let man = try? JSONDecoder().decode(SwitchGameManifest.self, from: data) else {
+            statusBanner = "Selected folder is missing manifest.json or update_manifest.json."
+            return
+        }
+        let target = Self.gamesRootURL.appendingPathComponent(man.title_id, isDirectory: true)
+        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+        mergeDirectory(from: pickedURL, to: target, skipNames: [])
+        statusBanner = "Imported (man.name) (Ver. (man.version ?? "1.0.0"))."
+        reload()
+    }
+
+    private func mergeDirectory(from src: URL, to dst: URL, skipNames: [String]) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: src, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
+        for item in items {
+            if skipNames.contains(item.lastPathComponent) { continue }
+            let destItem = dst.appendingPathComponent(item.lastPathComponent)
+            var isDir: ObjCBool = false
+            fm.fileExists(atPath: item.path, isDirectory: &isDir)
+            if isDir.boolValue {
+                try? fm.createDirectory(at: destItem, withIntermediateDirectories: true)
+                mergeDirectory(from: item, to: destItem, skipNames: [])
+            } else {
+                if fm.fileExists(atPath: destItem.path) { try? fm.removeItem(at: destItem) }
+                try? fm.copyItem(at: item, to: destItem)
+            }
+        }
+    }
+}
+
+// MARK: - Per-Game Settings Store (stored cleanly in UserDefaults, zero env var jargon in UI)
+
+struct SwitchGamePrefs: Equatable {
+    var fpsTarget: String = "60"           // "30", "40", "60"
+    var opMode: String = "0"               // "0" Handheld, "1" Docked
+    var dockedRes: String = "auto"         // "auto", "720", "1080", "1440", "2160"
+    var renderScale: Double = 0.75         // 0.50 .. 1.00
+    var dynamicResolution: Bool = true     // Recommended ON for smooth 60 fps
+    var holdFramesWhenLate: Bool = false   // OFF avoids iPadOS GPU downclock 30 fps trap
+    var thermalCap: Bool = false           // OFF lets player push 60 fps; ON protects thermals
+    var showFPS: Bool = true
+    var rumble: Bool = true
+    var touchHaptics: Bool = true
+    var muteAudio: Bool = false
+    var ramLimitMB: Int = 0                // 0 = Automatic, else MiB (e.g. 8192 = 8.0 GB)
+    var lanPlay: Bool = false
+    var lanPeers: String = ""
+    var selectedAmiibo: String = ""        // filename in Documents/Amiibo/
+
+    static func load(for titleID: String) -> SwitchGamePrefs {
+        let d = UserDefaults.standard
+        let p = "sw.game.(titleID)."
+        var r = SwitchGamePrefs()
+        if let v = d.string(forKey: p + "fpsTarget") { r.fpsTarget = v }
+        if let v = d.string(forKey: p + "opMode") { r.opMode = v }
+        if let v = d.string(forKey: p + "dockedRes") { r.dockedRes = v }
+        if d.object(forKey: p + "renderScale") != nil { r.renderScale = d.double(forKey: p + "renderScale") }
+        if d.object(forKey: p + "dynamicResolution") != nil { r.dynamicResolution = d.bool(forKey: p + "dynamicResolution") }
+        if d.object(forKey: p + "holdFramesWhenLate") != nil { r.holdFramesWhenLate = d.bool(forKey: p + "holdFramesWhenLate") }
+        if d.object(forKey: p + "thermalCap") != nil { r.thermalCap = d.bool(forKey: p + "thermalCap") }
+        if d.object(forKey: p + "showFPS") != nil { r.showFPS = d.bool(forKey: p + "showFPS") }
+        if d.object(forKey: p + "rumble") != nil { r.rumble = d.bool(forKey: p + "rumble") }
+        if d.object(forKey: p + "touchHaptics") != nil { r.touchHaptics = d.bool(forKey: p + "touchHaptics") }
+        if d.object(forKey: p + "muteAudio") != nil { r.muteAudio = d.bool(forKey: p + "muteAudio") }
+        if d.object(forKey: p + "ramLimitMB") != nil { r.ramLimitMB = d.integer(forKey: p + "ramLimitMB") }
+        if d.object(forKey: p + "lanPlay") != nil { r.lanPlay = d.bool(forKey: p + "lanPlay") }
+        if let v = d.string(forKey: p + "lanPeers") { r.lanPeers = v }
+        if let v = d.string(forKey: p + "selectedAmiibo") { r.selectedAmiibo = v }
+        return r
+    }
+
+    func save(for titleID: String) {
+        let d = UserDefaults.standard
+        let p = "sw.game.(titleID)."
+        d.set(fpsTarget, forKey: p + "fpsTarget")
+        d.set(opMode, forKey: p + "opMode")
+        d.set(dockedRes, forKey: p + "dockedRes")
+        d.set(renderScale, forKey: p + "renderScale")
+        d.set(dynamicResolution, forKey: p + "dynamicResolution")
+        d.set(holdFramesWhenLate, forKey: p + "holdFramesWhenLate")
+        d.set(thermalCap, forKey: p + "thermalCap")
+        d.set(showFPS, forKey: p + "showFPS")
+        d.set(rumble, forKey: p + "rumble")
+        d.set(touchHaptics, forKey: p + "touchHaptics")
+        d.set(muteAudio, forKey: p + "muteAudio")
+        d.set(ramLimitMB, forKey: p + "ramLimitMB")
+        d.set(lanPlay, forKey: p + "lanPlay")
+        d.set(lanPeers, forKey: p + "lanPeers")
+        d.set(selectedAmiibo, forKey: p + "selectedAmiibo")
+    }
+
+    func applyToEnvironment() {
+        setenv("DM_FPS_TARGET", fpsTarget, 1)
+        setenv("DM_OPMODE", opMode, 1)
+        setenv("DM_DISPLAY_RES", dockedRes, 1)
+        setenv("DM_RENDER_SCALE", String(format: "%.2f", renderScale), 1)
+        setenv("DM_DYNAMIC_RESOLUTION", dynamicResolution ? "1" : "0", 1)
+        setenv("DM_FPS_HOLD", holdFramesWhenLate ? "on" : "off", 1)
+        setenv("DM_THERMAL_CAP", thermalCap ? "1" : "0", 1)
+        setenv("DM_SHOW_FPS", showFPS ? "1" : "0", 1)
+        setenv("DM_RUMBLE", rumble ? "1" : "0", 1)
+        setenv("DM_TOUCH_HAPTICS", touchHaptics ? "1" : "0", 1)
+        setenv("DM_AUDIO_MUTE", muteAudio ? "1" : "0", 1)
+        if ramLimitMB >= 1024 {
+            setenv("DM_RAM_LIMIT_MB", String(ramLimitMB), 1)
+        } else {
+            unsetenv("DM_RAM_LIMIT_MB")
+        }
+        setenv("DM_NETWORK", lanPlay ? "lan" : "off", 1)
+        if !lanPeers.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            setenv("DM_LAN_PEERS", lanPeers, 1)
+        }
+        if !selectedAmiibo.isEmpty {
+            let url = SwitchAmiiboStore.amiiboDirURL.appendingPathComponent(selectedAmiibo)
+            if FileManager.default.fileExists(atPath: url.path) {
+                setenv("DM_AMIIBO", url.path, 1)
+            }
+        }
+    }
+}
+
+// MARK: - Virtual Amiibo Store (.bin NTAG215 dumps in Documents/Amiibo/)
+
+struct SwitchAmiiboFile: Identifiable, Hashable {
+    let filename: String
+    let url: URL
+    let uidHex: String
+    var id: String { filename }
+    var displayName: String {
+        (filename as NSString).deletingPathExtension
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+    }
+}
+
+final class SwitchAmiiboStore: ObservableObject {
+    @Published var files: [SwitchAmiiboFile] = []
+    @Published var activeTagName: String = ""
+    @Published var note: String = ""
+
+    static var amiiboDirURL: URL {
+        SwitchLibraryStore.docsURL.appendingPathComponent("Amiibo", isDirectory: true)
+    }
+
+    func reload() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: Self.amiiboDirURL, withIntermediateDirectories: true)
+        var list: [SwitchAmiiboFile] = []
+        if let entries = try? fm.contentsOfDirectory(at: Self.amiiboDirURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for u in entries.sorted(by: { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }) {
+                guard u.pathExtension.lowercased() == "bin" else { continue }
+                if let uid = Self.validateNTAG215(at: u) {
+                    list.append(SwitchAmiiboFile(filename: u.lastPathComponent, url: u, uidHex: uid))
+                }
+            }
+        }
+        files = list
+        refreshActive()
+    }
+
+    func refreshActive() {
+        var buf = [CChar](repeating: 0, count: 128)
+        if sw_amiibo_active_name(&buf, buf.count) != 0 {
+            activeTagName = String(cString: buf)
+        } else {
+            activeTagName = ""
+        }
+    }
+
+    /// Validates an NTAG215 dump matching dm/host/hle_sdk16.c (520..4096 bytes, F1 10 FF EE at +0x0C, 0x02 at +0x5B).
+    static func validateNTAG215(at url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url),
+              data.count >= 520, data.count <= 4096,
+              data[0x0C] == 0xF1, data[0x0D] == 0x10, data[0x0E] == 0xFF, data[0x0F] == 0xEE,
+              data[0x5B] == 0x02 else { return nil }
+        let uid = [data[0], data[1], data[2], data[4], data[5], data[6], data[7]]
+        return uid.map { String(format: "%02X", $0) }.joined(separator: ":")
+    }
+
+    func importBin(from url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard Self.validateNTAG215(at: url) != nil else {
+            note = "(url.lastPathComponent) is not a valid NTAG215 amiibo .bin dump."
+            return
+        }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: Self.amiiboDirURL, withIntermediateDirectories: true)
+        let dst = Self.amiiboDirURL.appendingPathComponent(url.lastPathComponent)
+        if fm.fileExists(atPath: dst.path) { try? fm.removeItem(at: dst) }
+        do {
+            try fm.copyItem(at: url, to: dst)
+            note = "Imported (url.lastPathComponent)."
+            reload()
+        } catch {
+            note = "Could not import (url.lastPathComponent): (error.localizedDescription)"
+        }
+    }
+
+    func tap(_ file: SwitchAmiiboFile) -> Bool {
+        let rc = sw_amiibo_scan(file.url.path)
+        refreshActive()
+        if rc == 1 {
+            note = "Tapped (file.displayName) onto the virtual NFC reader."
+            return true
+        } else if rc == -1 {
+            note = "An amiibo is already active on the reader — remove it first."
+            return false
+        } else {
+            note = "Could not read (file.filename) as an NTAG215 amiibo."
+            return false
+        }
+    }
+
+    func removeActive() {
+        sw_amiibo_remove()
+        refreshActive()
+        note = "Removed amiibo from the virtual NFC reader."
+    }
+}
+
+// MARK: - Live Controller Inventory (ONLY subscribed while UI is on screen!)
+
+enum SwitchPadStyle: String {
+    case joyConL, joyConR, joyConPair, xbox, playstation, pro, generic
+}
+
+struct SwitchPadSlot: Identifiable {
+    let id: Int
+    let playerNumber: Int
+    let name: String
+    let style: SwitchPadStyle
+    let connected: Bool
+    let batteryPct: Int?
+    let detail: String
+}
+
+final class SwitchControllerStore: ObservableObject {
+    @Published var slots: [SwitchPadSlot] = []
+    @Published var pairState: Int = 0   // 0=none, 1=separate L+R, 2=iPadOS system-combined L/R
+    @Published var isSplit: Bool = false
+    private var observers: [NSObjectProtocol] = []
+
+    func startObserving() {
+        stopObserving()
+        refresh()
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in self?.refresh() })
+        observers.append(nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in self?.refresh() })
+    }
+
+    func stopObserving() {
+        let nc = NotificationCenter.default
+        for o in observers { nc.removeObserver(o) }
+        observers.removeAll()
+    }
+
+    func toggleSplit() {
+        let next = !isSplit
+        sw_joycon_split_mode_set(next ? 1 : 0)
+        refresh()
+    }
+
+    func refresh() {
+        pairState = Int(sw_joycon_pair_state())
+        isSplit = sw_joycon_split_mode_get() != 0
+        var out: [SwitchPadSlot] = []
+        let pads = GCController.controllers()
+
+        if pairState == 2 && isSplit, let combined = pads.first(where: { ($0.productCategory).contains("Joy-Con") }) {
+            let bat = combined.battery.map { Int($0.batteryLevel * 100) }
+            out.append(SwitchPadSlot(id: 0, playerNumber: 1, name: "Joy-Con (L) Sideways", style: .joyConL, connected: true, batteryPct: bat, detail: "Software Split • Left Stick + D-Pad"))
+            out.append(SwitchPadSlot(id: 1, playerNumber: 2, name: "Joy-Con (R) Sideways", style: .joyConR, connected: true, batteryPct: bat, detail: "Software Split • Right Stick + ABXY"))
+        } else {
+            for (idx, c) in pads.prefix(4).enumerated() {
+                let style = classify(c)
+                let bat = c.battery.map { Int($0.batteryLevel * 100) }
+                let detail: String
+                switch style {
+                case .joyConL, .joyConR: detail = isSplit ? "Sideways • SL/SR Active" : "Paired Dual Joy-Con"
+                case .joyConPair: detail = "Dual Joy-Con Pair"
+                case .xbox: detail = "Bluetooth • Rumble Ready"
+                case .playstation: detail = "Bluetooth • Motion & Rumble"
+                case .pro: detail = "Nintendo Pro Controller"
+                case .generic: detail = "Extended Gamepad"
+                }
+                out.append(SwitchPadSlot(id: idx, playerNumber: idx + 1, name: c.vendorName ?? c.productCategory, style: style, connected: true, batteryPct: bat, detail: detail))
+            }
+        }
+        while out.count < 4 {
+            let p = out.count + 1
+            out.append(SwitchPadSlot(id: out.count, playerNumber: p, name: p == 4 ? "Touch / Virtual Gamepad" : "Empty Slot", style: .generic, connected: false, batteryPct: nil, detail: p == 4 ? "Auto-hides when pad active" : "Hold Sync to pair"))
+        }
+        slots = out
+    }
+
+    private func classify(_ c: GCController) -> SwitchPadStyle {
+        let cat = c.productCategory.lowercased()
+        let ven = (c.vendorName ?? "").lowercased()
+        if cat.contains("joy-con (l/r)") || (cat.contains("joy-con") && c.extendedGamepad != nil) { return .joyConPair }
+        if cat.contains("joy-con (l)") { return .joyConL }
+        if cat.contains("joy-con (r)") { return .joyConR }
+        if cat.contains("xbox") || ven.contains("xbox") || ven.contains("microsoft") { return .xbox }
+        if cat.contains("dualsense") || cat.contains("dualshock") || ven.contains("sony") || ven.contains("playstation") { return .playstation }
+        if cat.contains("pro controller") || ven.contains("nintendo") { return .pro }
+        return .generic
+    }
+}

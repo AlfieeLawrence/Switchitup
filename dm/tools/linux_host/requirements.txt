@@ -1,0 +1,3 @@
+# What the Linux host (Windows: WSL2, docs/windows.md) needs beside .github/requirements/tools.txt: the project file's parser, and Zstandard for Python before 3.14
+PyYAML==6.0.5
+backports.zstd==1.9.0
