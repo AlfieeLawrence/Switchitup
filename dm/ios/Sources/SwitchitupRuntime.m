@@ -230,3 +230,45 @@ int sw_launch_game_package(const char *pkg_dir, const char *title_id, char *err_
     front_ios_start_guest_thread(dmDir.fileSystemRepresentation);
     return 1;
 }
+
+
+void sw_set_saves_root(const char *path) {
+    if (path && *path) {
+        [NSUserDefaults.standardUserDefaults setObject:@(path) forKey:@"sw.saves.root"];
+    } else {
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"sw.saves.root"];
+    }
+}
+
+void sw_prepare_save_env_for_title(const char *title_id) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!docs.length) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *tid = (title_id && *title_id) ? @(title_id) : @"";
+    NSString *customRoot = [NSUserDefaults.standardUserDefaults stringForKey:@"sw.saves.root"];
+    NSString *savesBase = (customRoot.length && [fm fileExistsAtPath:customRoot]) ? customRoot : [docs stringByAppendingPathComponent:@"Saves"];
+    NSString *legacySave = [docs stringByAppendingPathComponent:@"save"];
+    NSString *saveDir = tid.length ? [savesBase stringByAppendingPathComponent:tid] : savesBase;
+    // Preserve existing legacy saves in Documents/save/ if no per-title save exists yet for that title
+    if (!customRoot.length && [fm fileExistsAtPath:legacySave] && (!tid.length || [tid isEqualToString:@"0400486024DEC000"]) && ![fm fileExistsAtPath:saveDir]) {
+        saveDir = legacySave;
+    }
+    [fm createDirectoryAtPath:saveDir withIntermediateDirectories:YES attributes:nil error:nil];
+    setenv("DM_SAVE", saveDir.fileSystemRepresentation, 1);
+}
+
+void sw_set_selected_users(int primary_user_1based, int coop_user_1based) {
+    int p1 = (primary_user_1based >= 1 && primary_user_1based <= 8) ? primary_user_1based : 1;
+    char buf[16];
+    snprintf(buf, sizeof buf, "%d", p1);
+    setenv("DM_USER", buf, 1);
+    if (coop_user_1based >= 1 && coop_user_1based <= 8 && coop_user_1based != p1) {
+        char cbuf[32];
+        snprintf(cbuf, sizeof cbuf, "%d,%d", p1, coop_user_1based);
+        setenv("DM_COOP_USERS", cbuf, 1);
+        // Enable 2-player HID slots when launching with a co-op partner
+        setenv("DM_PLAYERS", "2", 1);
+    } else {
+        unsetenv("DM_COOP_USERS");
+    }
+}

@@ -52,6 +52,15 @@ void sw_joycon_split_mode_set(int split);
 // Returns 1 if two separate Joy-Cons (L & R) are connected, 2 if iPadOS system-combined Joy-Con (L/R) is connected, 0 otherwise.
 int sw_joycon_pair_state(void);
 
+// Set active primary user (1..8) and optional co-op Player 2 user (0 = single-player, 1..8 = co-op).
+void sw_set_selected_users(int primary_user_1based, int coop_user_1based);
+// Ensure DM_SAVE is initialized for a game title so AccountUsers can list/create users before launch.
+void sw_prepare_save_env_for_title(const char *title_id);
+
+void front_screenshot_take(void);
+
+void sw_set_saves_root(const char *path);
+
 #ifdef __cplusplus
 }
 #endif

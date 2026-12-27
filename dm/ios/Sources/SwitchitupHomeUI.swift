@@ -12,6 +12,7 @@ enum SwitchScreen: Equatable {
     case home
     case game(SwitchGamePackage)
     case settings(titleID: String, category: SwitchSettingsCategory)
+    case amiibo
     case controllers
 }
 
@@ -19,10 +20,9 @@ enum SwitchSettingsCategory: String, CaseIterable, Identifiable {
     case performance = "Performance & Frame Rate"
     case display = "Display & Console Mode"
     case memory = "RAM Limiter & Memory"
-    case amiibo = "Amiibo Emulator"
     case localPlay = "Local Play & Nearby Switch"
     case controls = "Controllers & Touch"
-    case advanced = "Cloud Saves & Storage"
+    case advanced = "Saves & Storage Location"
     var id: String { rawValue }
 }
 
@@ -41,8 +41,15 @@ struct SwitchitupRootView: View {
     @State private var memUsedBytes: UInt64 = 0
     @State private var memAvailBytes: UInt64 = 0
     @State private var pickingPackageFolder = false
+    @AppStorage("sw.ui.theme") private var themeMode: String = "light"
     @State private var pickingAmiiboBin = false
+    @State private var pickingSavesFolder = false
+    @State private var pickingMoveSavesFolder = false
+    @State private var storageBanner: String?
+    @State private var showPowerMenu: Bool = false
     @State private var launchError: String?
+    @State private var userPickerPkg: SwitchGamePackage?
+    @State private var controllersScrollIdx: Int = 0
 
     private var activeSuspendedTitleID: String? {
         guard sw_game_is_suspended() else { return nil }
@@ -63,6 +70,8 @@ struct SwitchitupRootView: View {
                         gameDetailView(pkg)
                     case .settings(let tid, let cat):
                         settingsAppView(initialTitleID: tid, initialCategory: cat)
+                    case .amiibo:
+                        amiiboAppView
                     case .controllers:
                         controllersView
                     }
@@ -70,7 +79,34 @@ struct SwitchitupRootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 bottomFooterBar
             }
+            if let pkg = userPickerPkg {
+                SwitchUserSelectorOverlay(
+                    pkg: pkg,
+                    pad: pad,
+                    onCancel: { userPickerPkg = nil },
+                    onStart: { primarySlot, coopSlot in
+                        userPickerPkg = nil
+                        sw_prepare_save_env_for_title(pkg.titleID)
+                        sw_set_selected_users(Int32(primarySlot + 1), Int32(coopSlot >= 0 ? coopSlot + 1 : 0))
+                        launchOrResume(pkg)
+                    }
+                )
+                .transition(.opacity)
+            }
+            if showPowerMenu {
+                SwitchPowerMenuOverlay(
+                    pad: pad,
+                    hasRunningGame: activeSuspendedTitleID != nil,
+                    onCancel: { showPowerMenu = false },
+                    onShutdown: {
+                        showPowerMenu = false
+                        front_ios_quit()
+                    }
+                )
+                .transition(.opacity)
+            }
         }
+        .preferredColorScheme(themeMode == "dark" ? .dark : (themeMode == "light" ? .light : nil))
         .foregroundStyle(SwitchTheme.ink)
         .onAppear {
             library.reload()
@@ -89,6 +125,26 @@ struct SwitchitupRootView: View {
         .fileImporter(isPresented: $pickingPackageFolder, allowedContentTypes: [.folder], allowsMultipleSelection: false) { res in
             if case .success(let urls) = res, let url = urls.first {
                 library.importPackageFolder(from: url)
+            }
+        }
+        .fileImporter(isPresented: $pickingSavesFolder, allowedContentTypes: [.folder], allowsMultipleSelection: false) { res in
+            if case .success(let urls) = res, let url = urls.first {
+                _ = url.startAccessingSecurityScopedResource()
+                sw_set_saves_root(url.path)
+                storageBanner = "Saves location updated to: \(url.lastPathComponent)"
+            }
+        }
+        .fileImporter(isPresented: $pickingMoveSavesFolder, allowedContentTypes: [.folder], allowsMultipleSelection: false) { res in
+            if case .success(let urls) = res, let url = urls.first {
+                _ = url.startAccessingSecurityScopedResource()
+                do {
+                    let src = SwitchLibraryStore.activeSavesRootURL
+                    let count = try library.safeMoveDirectory(from: src, to: url)
+                    sw_set_saves_root(url.path)
+                    storageBanner = "Safely moved & verified \(count) save file(s) to \(url.lastPathComponent)."
+                } catch {
+                    storageBanner = "Safe move aborted (original saves untouched): \(error.localizedDescription)"
+                }
             }
         }
         .fileImporter(isPresented: $pickingAmiiboBin, allowedContentTypes: [.data], allowsMultipleSelection: true) { res in
@@ -118,15 +174,6 @@ struct SwitchitupRootView: View {
 
     private var topStatusBar: some View {
         HStack(spacing: 14) {
-            HStack(spacing: 10) {
-                Circle().fill(SwitchTheme.cyan).frame(width: 32, height: 32)
-                    .overlay(Image(systemName: "person.fill").font(.system(size: 16)).foregroundStyle(.white))
-                Text("Player").font(.system(.headline, design: .rounded).weight(.semibold))
-            }
-            .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(SwitchTheme.surface, in: Capsule())
-            .overlay(Capsule().stroke(SwitchTheme.border, lineWidth: 1))
-
             HStack(spacing: 6) {
                 Circle().fill(SwitchTheme.coral).frame(width: 10, height: 10)
                 Circle().fill(SwitchTheme.cyan).frame(width: 10, height: 10)
@@ -289,13 +336,14 @@ struct SwitchitupRootView: View {
 
     private var dockItems: [(label: String, symbol: String, color: Color, action: () -> Void)] {
         let firstTID = library.games.first?.titleID ?? "GLOBAL"
+        let isDark = (themeMode == "dark")
         return [
-            ("Library", "square.grid.2x2.fill", SwitchTheme.coral, { screen = .home; focusedDockIdx = -1 }),
-            ("Amiibo", "wave.3.right.circle.fill", SwitchTheme.purple, { screen = .settings(titleID: firstTID, category: .amiibo) }),
+            ("Amiibo", "wave.3.right.circle.fill", SwitchTheme.purple, { screen = .amiibo }),
             ("Controllers", "gamecontroller.fill", SwitchTheme.cyan, { screen = .controllers }),
-            ("RAM Monitor", "memorychip.fill", SwitchTheme.mint, { screen = .settings(titleID: firstTID, category: .memory) }),
             ("Settings", "gearshape.fill", SwitchTheme.ink, { screen = .settings(titleID: firstTID, category: .performance) }),
             ("Import", "plus.circle.fill", SwitchTheme.amber, { pickingPackageFolder = true }),
+            (isDark ? "Light" : "Dark", isDark ? "sun.max.fill" : "moon.fill", isDark ? SwitchTheme.amber : SwitchTheme.psBlue, { themeMode = isDark ? "light" : "dark" }),
+            ("Power", "power", SwitchTheme.coral, { showPowerMenu = true }),
         ]
     }
 
@@ -307,11 +355,11 @@ struct SwitchitupRootView: View {
                     VStack(spacing: 6) {
                         ZStack {
                             Circle()
-                                .fill(idx == 0 ? item.color : SwitchTheme.surfaceAlt)
+                                .fill(SwitchTheme.surfaceAlt)
                                 .frame(width: 58, height: 58)
                             Image(systemName: item.symbol)
                                 .font(.system(size: 24, weight: .semibold))
-                                .foregroundStyle(idx == 0 ? .white : item.color)
+                                .foregroundStyle(item.color)
                         }
                         .overlay(Circle().stroke(SwitchTheme.cyan, lineWidth: isFocused ? 4 : 0).padding(-4))
                         Text(item.label)
@@ -377,7 +425,7 @@ struct SwitchitupRootView: View {
                         }
 
                         // Primary Play / Resume button
-                        Button { launchOrResume(pkg) } label: {
+                        Button { requestPlayOrResume(pkg) } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: "play.fill").font(.system(size: 20, weight: .bold))
                                 Text(isSuspended ? "Resume Game" : "Play Game")
@@ -412,7 +460,7 @@ struct SwitchitupRootView: View {
                                     .font(.caption).foregroundStyle(SwitchTheme.muted)
                             }
                             Spacer()
-                            Button("Select .bin") { screen = .settings(titleID: pkg.titleID, category: .amiibo) }
+                            Button("Open Amiibo App") { screen = .amiibo }
                                 .font(.footnote.weight(.bold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 14).padding(.vertical, 9)
@@ -454,7 +502,17 @@ struct SwitchitupRootView: View {
             .background(bg, in: Capsule())
     }
 
+    private func requestPlayOrResume(_ pkg: SwitchGamePackage) {
+        if activeSuspendedTitleID == pkg.titleID {
+            launchOrResume(pkg)
+            return
+        }
+        sw_prepare_save_env_for_title(pkg.titleID)
+        userPickerPkg = pkg
+    }
+
     private func launchOrResume(_ pkg: SwitchGamePackage) {
+        library.recordGamePlayed(pkg.titleID)
         let prefs = SwitchGamePrefs.load(for: pkg.titleID)
         prefs.applyToEnvironment()
 
@@ -488,15 +546,116 @@ struct SwitchitupRootView: View {
     private func settingsAppView(initialTitleID: String, initialCategory: SwitchSettingsCategory) -> some View {
         SwitchSettingsPane(
             games: library.games,
+            pad: pad,
             amiibo: amiibo,
             memUsedBytes: memUsedBytes,
             memAvailBytes: memAvailBytes,
             selectedTitleID: initialTitleID,
             selectedCategory: initialCategory,
             onBack: { screen = .home },
-            onPickAmiibo: { pickingAmiiboBin = true },
-            onPickPackage: { pickingPackageFolder = true }
+            onPickPackage: { pickingPackageFolder = true },
+            onChooseSavesFolder: { pickingSavesFolder = true },
+            onMoveSavesFolder: { pickingMoveSavesFolder = true },
+            storageBanner: storageBanner
         )
+    }
+
+    // MARK: - Dedicated Amiibo App (Standalone Manager for Preloaded & Imported .bin Files)
+
+    private var amiiboAppView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    Button { screen = .home } label: {
+                        Label("Home", systemImage: "chevron.left")
+                            .font(.system(.callout, design: .rounded).weight(.semibold))
+                            .padding(.horizontal, 16).padding(.vertical, 9)
+                            .background(SwitchTheme.surface, in: Capsule())
+                            .overlay(Capsule().stroke(SwitchTheme.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    Text("Amiibo").font(.system(.title, design: .rounded).weight(.bold)).padding(.leading, 8)
+                    Spacer()
+                    Button { pickingAmiiboBin = true } label: {
+                        Label("Import .bin…", systemImage: "plus.circle.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18).padding(.vertical, 10)
+                            .background(SwitchTheme.purple, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 16) {
+                    Circle().fill(SwitchTheme.purple.opacity(0.16)).frame(width: 54, height: 54)
+                        .overlay(Image(systemName: "wave.3.right.circle.fill").font(.system(size: 28)).foregroundStyle(SwitchTheme.purple))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(amiibo.activeTagName.isEmpty ? "Virtual NFC Reader Ready" : "Preloaded on Reader: \(amiibo.activeTagName)")
+                            .font(.headline.weight(.bold))
+                        Text(amiibo.note.isEmpty ? "Tap any .bin amiibo below to preload it before launch or scan it mid-game from the Quick Menu." : amiibo.note)
+                            .font(.caption).foregroundStyle(SwitchTheme.muted)
+                    }
+                    Spacer()
+                    if !amiibo.activeTagName.isEmpty {
+                        Button("Remove Tag") { amiibo.removeActive() }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(SwitchTheme.coral)
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(SwitchTheme.coral.opacity(0.10), in: Capsule())
+                    }
+                }
+                .padding(18)
+                .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 20))
+                .overlay(RoundedRectangle(cornerRadius: 20).stroke(SwitchTheme.purple.opacity(0.35), lineWidth: 1.5))
+
+                if amiibo.files.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "tray").font(.system(size: 36)).foregroundStyle(SwitchTheme.muted)
+                        Text("No Amiibo .bin Files Yet").font(.headline)
+                        Text("Tap 'Import .bin…' to add your own legally dumped NTAG215 .bin files. They are stored in Documents/amiibo/.")
+                            .font(.subheadline).foregroundStyle(SwitchTheme.muted).multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(36)
+                    .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 22))
+                    .overlay(RoundedRectangle(cornerRadius: 22).stroke(SwitchTheme.border, lineWidth: 1))
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 14)], spacing: 14) {
+                        ForEach(amiibo.files) { f in
+                            let isPreloaded = (amiibo.activeTagName == f.displayName)
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Circle().fill(SwitchTheme.purple.opacity(0.18)).frame(width: 40, height: 40)
+                                        .overlay(Image(systemName: "person.crop.circle.fill").font(.system(size: 22)).foregroundStyle(SwitchTheme.purple))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(f.displayName).font(.subheadline.weight(.bold)).lineLimit(1)
+                                        Text("UID \(f.uidHex)").font(.caption2.monospaced()).foregroundStyle(SwitchTheme.muted)
+                                    }
+                                    Spacer()
+                                }
+                                HStack(spacing: 8) {
+                                    Button(isPreloaded ? "Preloaded ✓" : "Preload / Tap") { _ = amiibo.tap(f) }
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14).padding(.vertical, 8)
+                                        .background(isPreloaded ? SwitchTheme.mint : SwitchTheme.purple, in: Capsule())
+                                    Spacer()
+                                    Button { try? FileManager.default.removeItem(at: f.url); amiibo.reload() } label: {
+                                        Image(systemName: "trash").font(.caption.weight(.bold)).foregroundStyle(SwitchTheme.coral)
+                                            .padding(8).background(SwitchTheme.coral.opacity(0.10), in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(16)
+                            .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 18))
+                            .overlay(RoundedRectangle(cornerRadius: 18).stroke(isPreloaded ? SwitchTheme.purple : SwitchTheme.border, lineWidth: isPreloaded ? 2 : 1))
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 36).padding(.vertical, 14)
+        }
     }
 
     // MARK: - Controllers Screen (Joy-Con Split/Rejoin + Xbox & PlayStation Art)
@@ -543,7 +702,7 @@ struct SwitchitupRootView: View {
                     }
                     Spacer()
                     if controllers.pairState != 0 {
-                        Button { controllers.toggleSplit() } label: {
+                        Button { controllers.toggleSplit(); pad.stop(); pad.start() } label: {
                             Text(controllers.isSplit ? "Rejoin as 1 Pair" : "Split into 2 Sideways")
                                 .font(.system(.callout, design: .rounded).weight(.bold))
                                 .foregroundStyle(.white)
@@ -623,6 +782,16 @@ struct SwitchitupRootView: View {
     // MARK: - Full Controller Navigation Handler
 
     private func handlePadCommand(_ cmd: SwitchPadCommand) {
+        if case .screenshot = cmd {
+            front_screenshot_take()
+            return
+        }
+        if case .home = cmd {
+            userPickerPkg = nil
+            screen = .home
+            return
+        }
+        if userPickerPkg != nil || showPowerMenu { return }
         switch screen {
         case .home:
             let totalTiles = library.games.count + 1
@@ -651,19 +820,30 @@ struct SwitchitupRootView: View {
         case .game(let pkg):
             switch cmd {
             case .back: screen = .home
-            case .confirm: launchOrResume(pkg)
+            case .confirm: requestPlayOrResume(pkg)
             case .secondaryX, .options: screen = .settings(titleID: pkg.titleID, category: .performance)
             case .secondaryY: screen = .controllers
             default: break
             }
+        case .amiibo:
+            if case .back = cmd { screen = .home }
+            else if case .secondaryY = cmd { pickingAmiiboBin = true }
+            else if case .confirm = cmd, let first = amiibo.files.first { _ = amiibo.tap(first) }
         case .controllers:
             switch cmd {
             case .back: screen = .home
-            case .secondaryX, .confirm: if controllers.pairState != 0 { controllers.toggleSplit() }
+            case .up: controllersScrollIdx = max(0, controllersScrollIdx - 1)
+            case .down: controllersScrollIdx = min(3, controllersScrollIdx + 1)
+            case .secondaryX, .confirm:
+                if controllers.pairState != 0 {
+                    controllers.toggleSplit()
+                    pad.stop()
+                    pad.start()
+                }
             default: break
             }
         case .settings:
-            if case .back = cmd { screen = .home }
+            break
         }
     }
 }
@@ -672,14 +852,21 @@ struct SwitchitupRootView: View {
 
 private struct SwitchSettingsPane: View {
     let games: [SwitchGamePackage]
+    @ObservedObject var pad: SwitchitupPadNavigator
     @ObservedObject var amiibo: SwitchAmiiboStore
+    @State private var focusInDetail: Bool = false
+    @State private var focusedRow: Int = 0
+    @State private var scrollAnchorID: String = "srow_0"
     let memUsedBytes: UInt64
     let memAvailBytes: UInt64
     @State var selectedTitleID: String
     @State var selectedCategory: SwitchSettingsCategory
     let onBack: () -> Void
-    let onPickAmiibo: () -> Void
+    @AppStorage("sw.ui.theme") private var themeMode: String = "light"
     let onPickPackage: () -> Void
+    let onChooseSavesFolder: () -> Void
+    let onMoveSavesFolder: () -> Void
+    let storageBanner: String?
 
     @State private var prefs: SwitchGamePrefs = SwitchGamePrefs()
 
@@ -758,7 +945,8 @@ private struct SwitchSettingsPane: View {
                 .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 22))
                 .overlay(RoundedRectangle(cornerRadius: 22).stroke(SwitchTheme.border, lineWidth: 1))
 
-                // Right settings detail pane
+                // Right settings detail pane (fully controller-navigable with auto-scroll)
+                ScrollViewReader { scrollProxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         Text(selectedCategory.rawValue)
@@ -771,7 +959,6 @@ private struct SwitchSettingsPane: View {
                         case .performance: performanceSection
                         case .display: displaySection
                         case .memory: memorySection
-                        case .amiibo: amiiboSection
                         case .localPlay: localPlaySection
                         case .controls: controlsSection
                         case .advanced: advancedSection
@@ -781,12 +968,124 @@ private struct SwitchSettingsPane: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 22))
-                .overlay(RoundedRectangle(cornerRadius: 22).stroke(SwitchTheme.border, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 22).stroke(focusInDetail ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focusInDetail ? 2 : 1))
+                .onChange(of: scrollAnchorID) { _, newID in
+                    withAnimation(.easeOut(duration: 0.16)) { scrollProxy.scrollTo(newID, anchor: .center) }
+                }
+                }
             }
             .padding(.horizontal, 32).padding(.bottom, 12)
         }
         .onAppear { prefs = SwitchGamePrefs.load(for: selectedTitleID) }
         .onChange(of: prefs) { _, newVal in newVal.save(for: selectedTitleID) }
+        .onReceive(pad.commands) { cmd in handleSettingsPad(cmd) }
+    }
+
+    private var rowCountForCategory: Int {
+        switch selectedCategory {
+        case .performance: return 5
+        case .display: return 3
+        case .memory: return 2
+        case .localPlay: return 2
+        case .controls: return 3
+        case .advanced: return 2
+        }
+    }
+
+    private func handleSettingsPad(_ cmd: SwitchPadCommand) {
+        let cats = SwitchSettingsCategory.allCases
+        let curIdx = cats.firstIndex(of: selectedCategory) ?? 0
+        if !focusInDetail {
+            switch cmd {
+            case .up:
+                selectedCategory = cats[(curIdx - 1 + cats.count) % cats.count]
+                focusedRow = 0
+                scrollAnchorID = "srow_0"
+            case .down:
+                selectedCategory = cats[(curIdx + 1) % cats.count]
+                focusedRow = 0
+                scrollAnchorID = "srow_0"
+            case .right, .confirm:
+                focusInDetail = true
+                focusedRow = 0
+                scrollAnchorID = "srow_0"
+            case .back:
+                onBack()
+            default: break
+            }
+        } else {
+            let maxRow = max(0, rowCountForCategory - 1)
+            switch cmd {
+            case .up:
+                focusedRow = max(0, focusedRow - 1)
+                scrollAnchorID = "srow_\(focusedRow)"
+            case .down:
+                focusedRow = min(maxRow, focusedRow + 1)
+                scrollAnchorID = "srow_\(focusedRow)"
+            case .back:
+                focusInDetail = false
+            case .left:
+                if !nudgeFocusedSlider(-1) { focusInDetail = false }
+            case .right:
+                _ = nudgeFocusedSlider(1)
+            case .confirm:
+                activateFocusedSetting()
+            default: break
+            }
+        }
+    }
+
+    private func nudgeFocusedSlider(_ delta: Int) -> Bool {
+        if selectedCategory == .display && focusedRow == 2 {
+            prefs.renderScale = min(1.0, max(0.5, prefs.renderScale + Double(delta) * 0.05))
+            return true
+        }
+        if selectedCategory == .memory && focusedRow == 1 {
+            let cur = prefs.ramLimitMB == 0 ? 6144 : prefs.ramLimitMB
+            let next = cur + delta * 512
+            prefs.ramLimitMB = next < 4096 ? 0 : min(Int(maxSafeRamGB * 1024), next)
+            return true
+        }
+        return false
+    }
+
+    private func activateFocusedSetting() {
+        switch selectedCategory {
+        case .performance:
+            switch focusedRow {
+            case 0:
+                let opts = ["30", "40", "60"]
+                let i = opts.firstIndex(of: prefs.fpsTarget) ?? 2
+                prefs.fpsTarget = opts[(i + 1) % opts.count]
+            case 1: prefs.holdFramesWhenLate.toggle()
+            case 2: prefs.thermalCap.toggle()
+            case 3: prefs.dynamicResolution.toggle()
+            case 4: prefs.showFPS.toggle()
+            default: break
+            }
+        case .display:
+            switch focusedRow {
+            case 0: prefs.opMode = (prefs.opMode == "0") ? "1" : "0"
+            case 1:
+                let opts = ["auto", "720", "1080", "1440", "2160"]
+                let i = opts.firstIndex(of: prefs.dockedRes) ?? 0
+                prefs.dockedRes = opts[(i + 1) % opts.count]
+            default: break
+            }
+        case .memory:
+            if focusedRow == 1 { prefs.ramLimitMB = (prefs.ramLimitMB == 0) ? 6144 : 0 }
+        case .localPlay:
+            if focusedRow == 0 { prefs.lanPlay.toggle() }
+        case .controls:
+            switch focusedRow {
+            case 0: prefs.rumble.toggle()
+            case 1: prefs.touchHaptics.toggle()
+            case 2: prefs.muteAudio.toggle()
+            default: break
+            }
+        case .advanced:
+            if focusedRow == 0 { onPickPackage() }
+        }
     }
 
     private func switchScope(to tid: String) {
@@ -808,15 +1107,15 @@ private struct SwitchSettingsPane: View {
                 .frame(width: 240)
             }
             Divider()
-            settingRow(title: "Hold Frames When Late", subtitle: "Turn off to prevent iPadOS from downclocking the GPU and locking 60 fps games to 30 fps.") {
+            settingRow(title: "Hold Frames When Late", rowIdx: 1, subtitle: "Turn off to prevent iPadOS from downclocking the GPU and locking 60 fps games to 30 fps.") {
                 Toggle("", isOn: $prefs.holdFramesWhenLate).labelsHidden()
             }
             Divider()
-            settingRow(title: "Thermal Frame Cap", subtitle: "Holds 30 fps while the iPad is hot. Turn off to keep pushing 60 fps.") {
+            settingRow(title: "Thermal Frame Cap", rowIdx: 2, subtitle: "Holds 30 fps while the iPad is hot. Turn off to keep pushing 60 fps.") {
                 Toggle("", isOn: $prefs.thermalCap).labelsHidden()
             }
             Divider()
-            settingRow(title: "Dynamic Resolution", subtitle: "Lets the game gently scale resolution under heavy scenes to hold your target frame rate.") {
+            settingRow(title: "Dynamic Resolution", rowIdx: 3, subtitle: "Lets the game gently scale resolution under heavy scenes to hold your target frame rate.") {
                 Toggle("", isOn: $prefs.dynamicResolution).labelsHidden()
             }
             Divider()
@@ -828,7 +1127,17 @@ private struct SwitchSettingsPane: View {
 
     private var displaySection: some View {
         VStack(alignment: .leading, spacing: 18) {
-            settingRow(title: "Console Mode", subtitle: "Handheld runs lighter shaders and resolutions; Docked enables higher TV detail.") {
+            settingRow(title: "Menu Appearance (Theme)", subtitle: "Switch between Basic White (Light), Basic Black (Dark), or iPadOS System appearance.") {
+                Picker("Theme", selection: $themeMode) {
+                    Text("Light").tag("light")
+                    Text("Dark").tag("dark")
+                    Text("System").tag("system")
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 240)
+            }
+            Divider()
+            settingRow(title: "Console Mode", rowIdx: 0, subtitle: "Handheld runs lighter shaders and resolutions; Docked enables higher TV detail.") {
                 Picker("Mode", selection: $prefs.opMode) {
                     Text("Handheld").tag("0")
                     Text("Docked").tag("1")
@@ -837,7 +1146,7 @@ private struct SwitchSettingsPane: View {
                 .frame(width: 220)
             }
             Divider()
-            settingRow(title: "Docked TV Resolution", subtitle: "Automatic caps the built-in iPad screen at 1080p to eliminate 1440p/4K docked stuttering.") {
+            settingRow(title: "Docked TV Resolution", rowIdx: 1, subtitle: "Automatic caps the built-in iPad screen at 1080p to eliminate 1440p/4K docked stuttering.") {
                 Picker("TV Resolution", selection: $prefs.dockedRes) {
                     Text("Auto (1080p)").tag("auto")
                     Text("720p").tag("720")
@@ -851,7 +1160,7 @@ private struct SwitchSettingsPane: View {
             Divider()
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Render Scale").font(.headline)
+                    Text("Render Scale").font(.headline).id("srow_2")
                     Spacer()
                     Text("\(Int(round(prefs.renderScale * 100)))%").font(.headline.monospacedDigit()).foregroundStyle(SwitchTheme.cyanDeep)
                 }
@@ -870,7 +1179,7 @@ private struct SwitchSettingsPane: View {
         return VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Live Memory Usage").font(.headline)
+                    Text("Live Memory Usage").font(.headline).id("srow_0")
                     Spacer()
                     Text(String(format: "%.2f GB used  •  %.2f GB available", usedGB, Double(memAvailBytes) / 1_073_741_824.0))
                         .font(.subheadline.weight(.semibold)).foregroundStyle(SwitchTheme.cyanDeep)
@@ -893,7 +1202,7 @@ private struct SwitchSettingsPane: View {
             Divider()
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("RAM Limiter").font(.headline)
+                    Text("RAM Limiter").font(.headline).id("srow_1")
                     Spacer()
                     Text(prefs.ramLimitMB == 0 ? "Automatic" : String(format: "%.1f GB", capGB))
                         .font(.headline.monospacedDigit()).foregroundStyle(SwitchTheme.cyanDeep)
@@ -913,70 +1222,14 @@ private struct SwitchSettingsPane: View {
         }
     }
 
-    private var amiiboSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Dumped Amiibo Library (.bin)").font(.headline)
-                    Text("Select your own NTAG215 .bin dumps. Preloaded amiibo also appear in the in-game radial wheel.")
-                        .font(.caption).foregroundStyle(SwitchTheme.muted)
-                }
-                Spacer()
-                Button(action: onPickAmiibo) {
-                    Label("Select .bin…", systemImage: "plus")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(SwitchTheme.purple, in: RoundedRectangle(cornerRadius: 12))
-                }
-                .buttonStyle(.plain)
-            }
-
-            if !amiibo.note.isEmpty {
-                Text(amiibo.note).font(.footnote.weight(.medium)).foregroundStyle(SwitchTheme.purple)
-            }
-
-            if amiibo.files.isEmpty {
-                Text("No .bin files imported yet. Tap 'Select .bin…' to choose your dumped amiibo files.")
-                    .font(.subheadline).foregroundStyle(SwitchTheme.muted)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 14))
-            } else {
-                ForEach(amiibo.files) { f in
-                    let isSelected = (prefs.selectedAmiibo == f.filename)
-                    HStack(spacing: 12) {
-                        Image(systemName: "wave.3.right.circle.fill")
-                            .font(.title2).foregroundStyle(SwitchTheme.purple)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(f.displayName).font(.subheadline.weight(.bold))
-                            Text("UID \(f.uidHex)").font(.caption.monospaced()).foregroundStyle(SwitchTheme.muted)
-                        }
-                        Spacer()
-                        Button(isSelected ? "Selected" : "Use") {
-                            prefs.selectedAmiibo = f.filename
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(isSelected ? SwitchTheme.mint : SwitchTheme.cyan)
-                        Button("Tap Now") { _ = amiibo.tap(f) }
-                            .buttonStyle(.borderedProminent)
-                            .tint(SwitchTheme.purple)
-                    }
-                    .padding(12)
-                    .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 14))
-                }
-            }
-        }
-    }
-
     private var localPlaySection: some View {
         VStack(alignment: .leading, spacing: 16) {
-            settingRow(title: "Local Network Play (LAN)", subtitle: "Enables same-room Wi-Fi multiplayer with other Switchitup devices, official Switch LAN Play modes, or a Switch running ldn_mitm.") {
+            settingRow(title: "Local Network Play (LAN)", rowIdx: 0, subtitle: "Enables same-room Wi-Fi multiplayer with other Switchitup devices, official Switch LAN Play modes, or a Switch running ldn_mitm.") {
                 Toggle("", isOn: $prefs.lanPlay).labelsHidden()
             }
             Divider()
             VStack(alignment: .leading, spacing: 8) {
-                Text("Manual Peer IP Addresses (Optional)").font(.headline)
+                Text("Manual Peer IP Addresses (Optional)").font(.headline).id("srow_1")
                 TextField("e.g. 192.168.1.42", text: $prefs.lanPeers)
                     .textFieldStyle(.roundedBorder)
                 Text("Same-room Wi-Fi devices are discovered automatically. Enter a Switch or iPad's local IP here if automatic discovery is blocked by your router.")
@@ -1004,7 +1257,7 @@ private struct SwitchSettingsPane: View {
                 Toggle("", isOn: $prefs.touchHaptics).labelsHidden()
             }
             Divider()
-            settingRow(title: "Mute Game Audio", subtitle: "Silences game sound without changing iPad system volume.") {
+            settingRow(title: "Mute Game Audio", rowIdx: 2, subtitle: "Silences game sound without changing iPad system volume.") {
                 Toggle("", isOn: $prefs.muteAudio).labelsHidden()
             }
         }
@@ -1012,18 +1265,72 @@ private struct SwitchSettingsPane: View {
 
     private var advancedSection: some View {
         VStack(alignment: .leading, spacing: 16) {
-            settingRow(title: "Import Game Update or DLC", subtitle: "Select a .swupd update/DLC folder converted on your PC. Preserves all existing saves and settings.") {
-                Button("Import Update…", action: onPickPackage)
-                    .buttonStyle(.borderedProminent)
-                    .tint(SwitchTheme.cyan)
+            if let banner = storageBanner {
+                Text(banner)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(SwitchTheme.cyanDeep)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SwitchTheme.cyan.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
             }
-            Divider()
-            Text("Saves are stored per game under Files > On My iPad > Switchitup > Saves/<TitleID>/ (existing Ocarina of Time saves in Documents/save/ are preserved automatically).")
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Active Saves Location").font(.headline).id("srow_0")
+                Text(SwitchLibraryStore.activeSavesRootURL.path)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(SwitchTheme.muted)
+                    .textSelection(.enabled)
+                Text("Folder layout: Games/<TitleID>/ (game packages), Updates/<TitleID>/ (updates & DLC), Saves/<TitleID>/ (per-game & per-user saves — kept separate so updates/reinstalls never lose saves).")
+                    .font(.caption).foregroundStyle(SwitchTheme.muted)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 14))
+
+            HStack(spacing: 12) {
+                Button(action: onChooseSavesFolder) {
+                    Label("Choose Saves Folder…", systemImage: "folder.badge.gearshape")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 11)
+                        .background(SwitchTheme.cyan, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .id("srow_1")
+
+                Button(action: onMoveSavesFolder) {
+                    Label("Safely Move Saves…", systemImage: "arrow.right.doc.on.clipboard")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SwitchTheme.ink)
+                        .padding(.horizontal, 16).padding(.vertical, 11)
+                        .background(SwitchTheme.surfaceAlt, in: Capsule())
+                        .overlay(Capsule().stroke(SwitchTheme.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text("Safe Move copies every save file to the new folder, verifies exact file sizes match, and only removes the original copy once 100% verified.")
                 .font(.caption).foregroundStyle(SwitchTheme.muted)
+
+            Divider()
+
+            Button(action: onPickPackage) {
+                Label("Import Game or Update Package (.swpkg / .swupd)", systemImage: "tray.and.arrow.down.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 11)
+                    .background(SwitchTheme.mint, in: Capsule())
+            }
+            .buttonStyle(.plain)
         }
     }
 
-    private func settingRow<Control: View>(title: String, subtitle: String, @ViewBuilder control: () -> Control) -> some View {
+    private func focusBox(_ rowIdx: Int) -> some View {
+        RoundedRectangle(cornerRadius: 12)
+            .stroke(focusInDetail && focusedRow == rowIdx ? SwitchTheme.cyan : Color.clear, lineWidth: 2)
+    }
+
+    private func settingRow<Control: View>(title: String, rowIdx: Int = -1, subtitle: String, @ViewBuilder control: () -> Control) -> some View {
         HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.headline)
@@ -1031,6 +1338,325 @@ private struct SwitchSettingsPane: View {
             }
             Spacer()
             control()
+        }
+        .padding(rowIdx >= 0 ? 8 : 0)
+        .background(focusInDetail && focusedRow == rowIdx ? SwitchTheme.cyan.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(focusBox(rowIdx))
+        .id(rowIdx >= 0 ? "srow_\(rowIdx)" : title)
+    }
+}
+
+
+// MARK: - Nintendo Switch-Style User Selector Overlay (with Create/Manage & Co-op Player 2)
+
+private struct SwitchUserSelectorOverlay: View {
+    let pkg: SwitchGamePackage
+    @ObservedObject var pad: SwitchitupPadNavigator
+    let onCancel: () -> Void
+    let onStart: (_ primarySlot: Int, _ coopSlot: Int) -> Void
+
+    @State private var users: [AccountUsers.Entry] = []
+    @State private var selectedIdx: Int = 0
+    @State private var coopEnabled: Bool = false
+    @State private var coopSlot: Int = -1
+    @State private var addingUser: Bool = false
+    @State private var newUserName: String = ""
+    @State private var userError: String?
+
+    private let avatarColors: [Color] = [
+        SwitchTheme.cyan, SwitchTheme.coral, SwitchTheme.mint, SwitchTheme.purple,
+        Color(red: 0.96, green: 0.62, blue: 0.04), Color(red: 0.23, green: 0.51, blue: 0.96),
+        Color(red: 0.92, green: 0.28, blue: 0.60), Color(red: 0.10, green: 0.72, blue: 0.65),
+    ]
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.55).ignoresSafeArea()
+                .onTapGesture { onCancel() }
+
+            VStack(spacing: 22) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Select a User")
+                            .font(.system(.title2, design: .rounded).weight(.bold))
+                        Text(pkg.name)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(SwitchTheme.muted)
+                    }
+                    Spacer()
+                    Button(action: onCancel) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 26))
+                            .foregroundStyle(SwitchTheme.muted)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 18) {
+                        ForEach(Array(users.enumerated()), id: \.offset) { idx, user in
+                            let isSelected = (idx == selectedIdx)
+                            let isCoop = (coopEnabled && user.slot == coopSlot)
+                            Button {
+                                selectedIdx = idx
+                                if coopSlot == user.slot { coopSlot = -1 }
+                            } label: {
+                                VStack(spacing: 10) {
+                                    ZStack(alignment: .topTrailing) {
+                                        Circle()
+                                            .fill(avatarColors[user.slot % avatarColors.count])
+                                            .frame(width: 82, height: 82)
+                                            .overlay(
+                                                Text(String(user.name.prefix(1)).uppercased())
+                                                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                                                    .foregroundStyle(.white)
+                                            )
+                                            .overlay(
+                                                Circle().stroke(isSelected ? SwitchTheme.cyan : (isCoop ? SwitchTheme.coral : Color.clear), lineWidth: 4)
+                                                    .padding(-5)
+                                            )
+                                        if isSelected {
+                                            Text("P1")
+                                                .font(.caption2.weight(.heavy))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                                .background(SwitchTheme.cyanDeep, in: Capsule())
+                                        } else if isCoop {
+                                            Text("P2")
+                                                .font(.caption2.weight(.heavy))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                                .background(SwitchTheme.coral, in: Capsule())
+                                        }
+                                    }
+                                    Text(user.name)
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(SwitchTheme.ink)
+                                        .lineLimit(1)
+                                        .frame(width: 96)
+                                }
+                                .padding(12)
+                                .background(isSelected ? SwitchTheme.cyan.opacity(0.10) : SwitchTheme.surfaceAlt, in: RoundedRectangle(cornerRadius: 18))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if users.count < AccountUsers.maxUsers {
+                            Button { addingUser = true } label: {
+                                VStack(spacing: 10) {
+                                    Circle()
+                                        .fill(SwitchTheme.surfaceAlt)
+                                        .frame(width: 82, height: 82)
+                                        .overlay(Image(systemName: "plus").font(.system(size: 28, weight: .bold)).foregroundStyle(SwitchTheme.muted))
+                                    Text("Add User")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(SwitchTheme.muted)
+                                }
+                                .padding(12)
+                                .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 18))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+
+                if users.count > 1 {
+                    HStack(spacing: 12) {
+                        Toggle(isOn: $coopEnabled) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Co-op: Select Second User (Player 2)")
+                                    .font(.subheadline.weight(.bold))
+                                Text("Passes a second local profile for co-op saves and unlocks.")
+                                    .font(.caption).foregroundStyle(SwitchTheme.muted)
+                            }
+                        }
+                        .tint(SwitchTheme.coral)
+                        if coopEnabled {
+                            Picker("Player 2", selection: $coopSlot) {
+                                ForEach(users.filter { $0.slot != (users[safe: selectedIdx]?.slot ?? 0) }) { u in
+                                    Text(u.name).tag(u.slot)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        }
+                    }
+                    .padding(14)
+                    .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 14))
+                    .onChange(of: coopEnabled) { _, on in
+                        if on && coopSlot < 0 {
+                            coopSlot = users.first(where: { $0.slot != (users[safe: selectedIdx]?.slot ?? 0) })?.slot ?? -1
+                        }
+                    }
+                }
+
+                if addingUser {
+                    HStack(spacing: 10) {
+                        TextField("New user nickname", text: $newUserName)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Create") { createUser() }
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16).padding(.vertical, 8)
+                            .background(SwitchTheme.cyan, in: Capsule())
+                        Button("Cancel") { addingUser = false; newUserName = ""; userError = nil }
+                            .font(.subheadline)
+                            .foregroundStyle(SwitchTheme.muted)
+                    }
+                }
+                if let err = userError {
+                    Text(err).font(.caption.weight(.semibold)).foregroundStyle(SwitchTheme.coral)
+                }
+
+                HStack(spacing: 14) {
+                    Button(action: onCancel) {
+                        Text("Back (B)")
+                            .font(.headline)
+                            .foregroundStyle(SwitchTheme.ink)
+                            .padding(.horizontal, 22).padding(.vertical, 13)
+                            .background(SwitchTheme.surfaceAlt, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        let p1 = users[safe: selectedIdx]?.slot ?? 0
+                        let p2 = (coopEnabled && coopSlot != p1) ? coopSlot : -1
+                        onStart(p1, p2)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "play.fill")
+                            Text("Start Software (A)")
+                        }
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 28).padding(.vertical, 13)
+                        .background(SwitchTheme.cyan, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(28)
+            .frame(maxWidth: 680)
+            .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(SwitchTheme.border, lineWidth: 1))
+            .shadow(color: .black.opacity(0.25), radius: 30, y: 12)
+        }
+        .onAppear { reloadUsers() }
+        .onReceive(pad.commands) { cmd in
+            guard !addingUser else { return }
+            switch cmd {
+            case .left:
+                selectedIdx = max(0, selectedIdx - 1)
+            case .right:
+                selectedIdx = min(max(0, users.count - 1), selectedIdx + 1)
+            case .secondaryX:
+                if users.count > 1 { coopEnabled.toggle() }
+            case .secondaryY:
+                if users.count < AccountUsers.maxUsers { addingUser = true }
+            case .back:
+                onCancel()
+            case .confirm:
+                let p1 = users[safe: selectedIdx]?.slot ?? 0
+                let p2 = (coopEnabled && coopSlot != p1) ? coopSlot : -1
+                onStart(p1, p2)
+            default: break
+            }
+        }
+    }
+
+    private func reloadUsers() {
+        users = AccountUsers.list().users
+        if selectedIdx >= users.count { selectedIdx = 0 }
+    }
+
+    private func createUser() {
+        let trimmed = newUserName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { userError = "Enter a nickname."; return }
+        if AccountUsers.addUser(name: trimmed) != nil {
+            newUserName = ""
+            addingUser = false
+            userError = nil
+            reloadUsers()
+            selectedIdx = max(0, users.count - 1)
+        } else {
+            userError = "Could not create user (max 8 users, valid UTF-8 name)."
+        }
+    }
+}
+
+private extension Array {
+    subscript(safe idx: Int) -> Element? { indices.contains(idx) ? self[idx] : nil }
+}
+
+
+// MARK: - Switch-Style Controller-Navigable Power Menu Overlay
+
+private struct SwitchPowerMenuOverlay: View {
+    @ObservedObject var pad: SwitchitupPadNavigator
+    let hasRunningGame: Bool
+    let onCancel: () -> Void
+    let onShutdown: () -> Void
+
+    @State private var focusedBtn: Int = 1   // 0 = Cancel, 1 = Shut Down
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.60).ignoresSafeArea()
+                .onTapGesture { onCancel() }
+
+            VStack(spacing: 20) {
+                Circle().fill(SwitchTheme.coral.opacity(0.16)).frame(width: 64, height: 64)
+                    .overlay(Image(systemName: "power").font(.system(size: 30, weight: .bold)).foregroundStyle(SwitchTheme.coral))
+                Text("Power Options")
+                    .font(.system(.title2, design: .rounded).weight(.bold))
+                Text(hasRunningGame
+                     ? "Switchitup will flush saves, cleanly stop the running game, and close the app."
+                     : "Close Switchitup and return to FlekDeck / iPadOS.")
+                    .font(.subheadline)
+                    .foregroundStyle(SwitchTheme.muted)
+                    .multilineTextAlignment(.center)
+
+                HStack(spacing: 14) {
+                    Button(action: onCancel) {
+                        Text("Cancel (B)")
+                            .font(.headline)
+                            .foregroundStyle(SwitchTheme.ink)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(SwitchTheme.surfaceAlt, in: Capsule())
+                            .overlay(Capsule().stroke(focusedBtn == 0 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: onShutdown) {
+                        Text("Shut Down (A)")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(SwitchTheme.coral, in: Capsule())
+                            .overlay(Capsule().stroke(focusedBtn == 1 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(28)
+            .frame(maxWidth: 440)
+            .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(SwitchTheme.border, lineWidth: 1))
+            .shadow(color: .black.opacity(0.28), radius: 28, y: 12)
+        }
+        .onReceive(pad.commands) { cmd in
+            switch cmd {
+            case .left: focusedBtn = 0
+            case .right: focusedBtn = 1
+            case .back: onCancel()
+            case .confirm:
+                if focusedBtn == 1 { onShutdown() } else { onCancel() }
+            default: break
+            }
         }
     }
 }

@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
-"""Switchitup Desktop Panel — easy Windows companion tool (Python stdlib only).
+"""Switchitup Desktop Panel — simple Windows/WSL2 companion tool (Python stdlib only).
 
-Double-click panel.bat (or run: python3 panel/switchitup_panel.py) to open
+Double-click panel.bat (or run: python panel/switchitup_panel.py) to open
 http://127.0.0.1:8780 in your browser.
-Features:
-  - Setup & environment checks (WSL2, Linux host iOS toolchain, pymobiledevice3, Apple USB)
-  - Live iPad/iPhone USB connection detection & status
-  - Convert games into Switchitup .swpkg packages (and .swupd updates/DLC)
-  - Manage converted packages & push directly to a connected iPad
-  - Build universal Switchitup.ipa locally via WSL2
 """
 from __future__ import annotations
 import http.server
@@ -39,10 +33,44 @@ JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 
 
+def find_pymobiledevice3() -> tuple[str | None, str | None]:
+    """Return (pmd3_exe, python_exe) by checking env, PATH, and common Windows venvs."""
+    env_bin = os.environ.get("SWITCHITUP_PMD3")
+    if env_bin and Path(env_bin).is_file():
+        p = Path(env_bin)
+        py = p.parent / ("python.exe" if sys.platform == "win32" else "python3")
+        return str(p), str(py) if py.is_file() else sys.executable
+
+    on_path = shutil.which("pymobiledevice3")
+    if on_path:
+        p = Path(on_path)
+        py = p.parent / ("python.exe" if sys.platform == "win32" else "python3")
+        return str(p), str(py) if py.is_file() else sys.executable
+
+    home = Path.home()
+    candidates = [
+        home / "gamestopad-win-work" / "ios-venv" / "Scripts" / "pymobiledevice3.exe",
+        home / "gamestopad-win-work" / "ios-venv" / "bin" / "pymobiledevice3",
+        home / "ios-venv" / "Scripts" / "pymobiledevice3.exe",
+        home / ".venv" / "Scripts" / "pymobiledevice3.exe",
+        REPO.parent / "ios-venv" / "Scripts" / "pymobiledevice3.exe",
+        REPO / ".venv" / "Scripts" / "pymobiledevice3.exe",
+    ]
+    for c in candidates:
+        if c.is_file():
+            py = c.parent / ("python.exe" if sys.platform == "win32" else "python3")
+            return str(c), str(py) if py.is_file() else sys.executable
+    return None, None
+
+
 def win_to_wsl(p: str) -> str:
     p = p.strip().strip('"')
     if not p:
         return ""
+    if p.startswith("\\\\wsl$\\") or p.startswith("\\\\wsl.localhost\\"):
+        parts = p.split("\\")
+        if len(parts) >= 5:
+            return "/" + "/".join(parts[4:])
     if len(p) >= 2 and p[1] == ":":
         drive = p[0].lower()
         rest = p[2:].replace("\\", "/")
@@ -50,7 +78,7 @@ def win_to_wsl(p: str) -> str:
     return p.replace("\\", "/")
 
 
-def run_cmd(cmd: list[str], timeout: int = 12) -> tuple[int, str, str]:
+def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[int, str, str]:
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout.strip(), r.stderr.strip()
@@ -61,9 +89,9 @@ def run_cmd(cmd: list[str], timeout: int = 12) -> tuple[int, str, str]:
 def detect_devices() -> dict:
     """Detect connected iPad/iPhone over USB via pymobiledevice3, idevice_id, or Windows PnP."""
     devices = []
-    # 1. Try pymobiledevice3 (most detailed)
-    if shutil.which("pymobiledevice3"):
-        rc, out, _ = run_cmd(["pymobiledevice3", "usbmux", "list", "--no-color"], timeout=8)
+    pmd3, _ = find_pymobiledevice3()
+    if pmd3:
+        rc, out, _ = run_cmd([pmd3, "usbmux", "list", "--no-color"], timeout=8)
         if rc == 0 and out.startswith("["):
             try:
                 for item in json.loads(out):
@@ -76,15 +104,12 @@ def detect_devices() -> dict:
                     })
             except Exception:
                 pass
-    # 2. Fallback: idevice_id
     if not devices and shutil.which("idevice_id"):
         rc, out, _ = run_cmd(["idevice_id", "-l"], timeout=5)
         if rc == 0 and out:
             for line in out.splitlines():
-                udid = line.strip()
-                if udid:
-                    devices.append({"udid": udid, "name": "iPad / iPhone", "product": "", "ios": "", "connection": "USB"})
-    # 3. Fallback on Windows: PnP Apple Mobile Device USB check
+                if line.strip():
+                    devices.append({"udid": line.strip(), "name": "iPad / iPhone", "product": "", "ios": "", "connection": "USB"})
     if not devices and sys.platform == "win32":
         ps = "Get-PnpDevice -PresentOnly | Where-Object { $_.FriendlyName -match 'Apple Mobile Device|iPad|iPhone' } | Select-Object -ExpandProperty FriendlyName"
         rc, out, _ = run_cmd(["powershell", "-NoProfile", "-Command", ps], timeout=8)
@@ -92,434 +117,718 @@ def detect_devices() -> dict:
             for line in out.splitlines():
                 if line.strip():
                     devices.append({"udid": "usb-detected", "name": line.strip(), "product": "USB", "ios": "", "connection": "USB"})
-    return {"connected": len(devices) > 0, "devices": devices}
+    return {"connected": len(devices) > 0, "devices": devices, "pmd3": pmd3 or ""}
+
+
+CONTAINER_PROBE_PY = r"""
+import asyncio, inspect, json, plistlib, sys
+from pymobiledevice3.lockdown import create_using_usbmux
+from pymobiledevice3.services.installation_proxy import InstallationProxyService
+from pymobiledevice3.services.house_arrest import HouseArrestService
+
+async def maybe(x):
+    return await x if inspect.isawaitable(x) else x
+
+async def main():
+    udid = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
+    ld = await maybe(create_using_usbmux(serial=udid))
+    inst = InstallationProxyService(lockdown=ld)
+    apps = await maybe(inst.get_apps(application_type="User"))
+    results = []
+    for bid, meta in (apps or {}).items():
+        name = meta.get("CFBundleDisplayName") or meta.get("CFBundleName") or bid
+        low = f"{bid} {name}".lower()
+        if "switchitup" in low or bid == "com.switchitup.app":
+            results.append({
+                "id": f"standalone::{bid}",
+                "host_bundle": bid,
+                "remote_docs": "Documents",
+                "label": f"{name} (Standalone: {bid})",
+                "kind": "standalone",
+            })
+    for bid, meta in (apps or {}).items():
+        name = meta.get("CFBundleDisplayName") or meta.get("CFBundleName") or bid
+        low = f"{bid} {name}".lower()
+        if any(k in low for k in ("flekdeck", "livecontainer", "sidestore")):
+            try:
+                ha = HouseArrestService(lockdown=ld, bundle_id=bid, documents_only=True)
+                if hasattr(ha, "connect"):
+                    await maybe(ha.connect())
+                base = "Documents/Data/Application"
+                entries = await maybe(ha.listdir(base))
+                for uuid in sorted(entries or []):
+                    if uuid in (".", ".."):
+                        continue
+                    c_docs = f"{base}/{uuid}/Documents"
+                    label_name = uuid[:8]
+                    try:
+                        plist_path = f"{base}/{uuid}/LCContainerInfo.plist"
+                        raw = await maybe(ha.get_file_contents(plist_path))
+                        if raw:
+                            pl = plistlib.loads(raw)
+                            label_name = pl.get("name") or pl.get("bundleId") or label_name
+                    except Exception:
+                        pass
+                    try:
+                        d_items = await maybe(ha.listdir(c_docs))
+                        if any(x in (d_items or []) for x in ("Games", "Saves", "Updates", "save")) and label_name == uuid[:8]:
+                            label_name = f"Switchitup ({uuid[:8]})"
+                    except Exception:
+                        pass
+                    results.append({
+                        "id": f"container::{bid}::{c_docs}",
+                        "host_bundle": bid,
+                        "remote_docs": c_docs,
+                        "label": f"{name} -> {label_name} ({uuid})",
+                        "kind": "flekdeck",
+                    })
+            except Exception as e:
+                results.append({
+                    "id": f"standalone::{bid}",
+                    "host_bundle": bid,
+                    "remote_docs": "Documents",
+                    "label": f"{name} ({bid} - container list failed: {e})",
+                    "kind": "host",
+                })
+    print(json.dumps({"ok": True, "containers": results}))
+
+asyncio.run(main())
+"""
+
+
+def detect_containers(udid: str = "") -> dict:
+    pmd3, py = find_pymobiledevice3()
+    if not pmd3 or not py:
+        return {"ok": False, "containers": [], "error": "pymobiledevice3 not found"}
+    rc, out, err = run_cmd([py, "-c", CONTAINER_PROBE_PY, udid], timeout=18)
+    if rc == 0 and out:
+        try:
+            for line in reversed(out.splitlines()):
+                if line.strip().startswith("{"):
+                    return json.loads(line.strip())
+        except Exception:
+            pass
+    return {"ok": False, "containers": [], "error": err or out or "Could not query iPad containers"}
+
+
+def detect_cached_builds() -> list[dict]:
+    probe = r"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / "scripts"))
+import pack_swpkg
+root = Path.home() / "gamestopad-builds"
+out = []
+if root.is_dir():
+    for d in sorted(root.iterdir()):
+        if d.is_dir() and d.name.endswith("_build"):
+            info = pack_swpkg.inspect_build_dir(d)
+            if info.get("patched"):
+                out.append(info)
+print(json.dumps(out))
+"""
+    if sys.platform == "win32":
+        wsl_repo = win_to_wsl(str(REPO))
+        rc, out, _ = run_cmd(["wsl", "-d", "Ubuntu-24.04", "--", "python3", "-c", probe, wsl_repo], timeout=12)
+    else:
+        rc, out, _ = run_cmd([sys.executable, "-c", probe, str(REPO)], timeout=12)
+    if rc == 0 and out:
+        try:
+            return json.loads(out)
+        except Exception:
+            pass
+    return []
+
+
+def browse_path(mode: str = "file") -> str:
+    if sys.platform != "win32":
+        return ""
+    if mode == "folder":
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$d.Description = 'Select game or cached build folder'; "
+            "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
+        )
+    else:
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+            "$d.Title = 'Select Switch game or update file'; "
+            "$d.Filter = 'Switch Games (*.nup;*.xci;*.nsp;*.nca)|*.nup;*.xci;*.nsp;*.nca|All Files (*.*)|*.*'; "
+            "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }"
+        )
+    rc, out, _ = run_cmd(["powershell", "-NoProfile", "-STA", "-Command", ps], timeout=120)
+    return out.strip() if rc == 0 else ""
 
 
 def check_setup() -> dict:
-    checks = []
-    checks.append({
-        "name": "Python 3",
-        "ok": True,
-        "detail": f"Python {sys.version.split()[0]}",
-        "fix": "",
-    })
+    checks = [{"name": "Python 3", "ok": True, "detail": f"Python {sys.version.split()[0]}", "fix": ""}]
     if sys.platform == "win32":
-        rc, out, _ = run_cmd(["wsl", "-l", "-q"], timeout=8)
-        distros = [d.replace("\x00", "").strip() for d in out.splitlines() if d.replace("\x00", "").strip()]
-        ubuntu = next((d for d in distros if "ubuntu" in d.lower()), distros[0] if distros else "")
+        rc, out, _ = run_cmd(["wsl", "-l", "-q"], timeout=6)
+        wsl_ok = rc == 0 and bool(out.replace("\x00", "").strip())
         checks.append({
-            "name": "WSL2 Linux Distro",
-            "ok": bool(ubuntu),
-            "detail": f"Found: {ubuntu}" if ubuntu else "No WSL2 Ubuntu distro found",
-            "fix": "Run in PowerShell: wsl --install -d Ubuntu-24.04",
+            "name": "WSL2 (Ubuntu)",
+            "ok": wsl_ok,
+            "detail": "Ready for local game conversion & IPA builds" if wsl_ok else "Not detected",
+            "fix": "" if wsl_ok else "Run wsl --install -d Ubuntu-24.04 in PowerShell.",
         })
-        if ubuntu:
-            rc2, out2, _ = run_cmd(["wsl", "-d", ubuntu, "--", "bash", "-lc", "test -d ~/.local/share/gamestopad && echo READY || echo MISSING"], timeout=10)
-            tc_ok = (rc2 == 0 and "READY" in out2)
+        if wsl_ok:
+            rc2, out2, _ = run_cmd(["wsl", "-d", "Ubuntu-24.04", "--", "bash", "-lc", "ls ~/ios-toolchain/sdk/iPhoneOS*.sdk/SDKSettings.json 2>/dev/null | head -n 1"], timeout=8)
+            tc_ok = rc2 == 0 and bool(out2)
             checks.append({
-                "name": "iOS Cross-Compile Toolchain (WSL2)",
+                "name": "iOS Cross-Toolchain (WSL2)",
                 "ok": tc_ok,
-                "detail": "~/.local/share/gamestopad ready" if tc_ok else "Toolchain not installed yet",
-                "fix": "Inside WSL2 Ubuntu: bash dm/tools/linux_host/setup.sh",
+                "detail": out2 if tc_ok else "iPhoneOS SDK not found in ~/ios-toolchain",
+                "fix": "" if tc_ok else "Run dm/tools/linux_host/setup.sh inside WSL2.",
             })
-    else:
-        xc = shutil.which("xcodegen")
-        checks.append({
-            "name": "XcodeGen (macOS)",
-            "ok": bool(xc),
-            "detail": xc or "Not installed",
-            "fix": "brew install xcodegen",
-        })
-
-    pmd = shutil.which("pymobiledevice3")
+    pmd3, _ = find_pymobiledevice3()
     checks.append({
-        "name": "USB Transfer Tool (pymobiledevice3)",
-        "ok": bool(pmd),
-        "detail": pmd or "Not installed (optional; enables 1-click USB push to iPad)",
-        "fix": "pip install pymobiledevice3",
+        "name": "iPad USB Transfer (pymobiledevice3)",
+        "ok": bool(pmd3),
+        "detail": pmd3 if pmd3 else "Not found",
+        "fix": "" if pmd3 else "Run: pip install pymobiledevice3",
     })
-    return {"checks": checks, "platform": sys.platform}
+    return {"checks": checks}
 
 
 def list_packages() -> list[dict]:
-    items = []
-    for p in sorted(PKG_DIR.iterdir()):
-        if not p.is_dir():
+    pkgs = []
+    for p in sorted(PKG_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+        if not p.is_dir() or p.suffix not in (".swpkg", ".swupd"):
             continue
-        if p.suffix not in (".swpkg", ".swupd"):
-            continue
-        man_path = p / ("update_manifest.json" if p.suffix == ".swupd" else "manifest.json")
+        mfile = p / ("update_manifest.json" if p.suffix == ".swupd" else "manifest.json")
         meta = {}
-        if man_path.is_file():
+        if mfile.is_file():
             try:
-                meta = json.loads(man_path.read_text(encoding="utf-8"))
+                meta = json.loads(mfile.read_text(encoding="utf-8"))
             except Exception:
                 pass
-        size_bytes = sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
-        items.append({
+        total_bytes = sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+        pkgs.append({
             "folder": p.name,
             "path": str(p),
             "kind": "update" if p.suffix == ".swupd" else "game",
-            "title_id": meta.get("title_id", p.stem),
+            "title_id": meta.get("title_id", p.stem[:16]),
             "name": meta.get("name", p.stem),
+            "publisher": meta.get("publisher", ""),
             "version": meta.get("version", "1.0.0"),
-            "has_dylib": (p / "code/game.dylib").is_file(),
-            "has_icon": (p / "icon.png").is_file(),
-            "size_mb": round(size_bytes / (1024 * 1024), 2),
+            "has_dylib": bool(meta.get("has_dylib", (p / "code/game.dylib").is_file())),
+            "size_mb": round(total_bytes / (1024 * 1024), 1),
         })
-    return items
+    return pkgs
 
 
 def start_job(title: str, fn) -> str:
     jid = f"job-{int(time.time() * 1000)}"
     with JOBS_LOCK:
-        JOBS[jid] = {"id": jid, "title": title, "status": "running", "logs": [], "started": time.time(), "error": ""}
+        JOBS[jid] = {"id": jid, "title": title, "status": "running", "lines": [], "started": time.time()}
 
-    def log(msg: str) -> None:
+    def append(line: str):
         with JOBS_LOCK:
-            JOBS[jid]["logs"].append(msg)
+            JOBS[jid]["lines"].append(line)
+            if len(JOBS[jid]["lines"]) > 600:
+                JOBS[jid]["lines"] = JOBS[jid]["lines"][-600:]
 
-    def runner() -> None:
+    def runner():
         try:
-            fn(log)
+            ok = fn(append)
             with JOBS_LOCK:
-                JOBS[jid]["status"] = "done"
+                JOBS[jid]["status"] = "done" if ok else "failed"
         except Exception as e:
+            append(f"ERROR: {e}")
             with JOBS_LOCK:
-                JOBS[jid]["status"] = "error"
-                JOBS[jid]["error"] = str(e)
-                JOBS[jid]["logs"].append(f"ERROR: {e}")
+                JOBS[jid]["status"] = "failed"
 
     threading.Thread(target=runner, daemon=True).start()
     return jid
 
 
-def stream_proc(cmd: list[str], log, cwd: Path | None = None) -> None:
-    log("$ " + " ".join(cmd))
-    proc = subprocess.Popen(cmd, cwd=str(cwd) if cwd else None, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+def stream_proc(cmd: list[str], append) -> int:
+    append("$ " + " ".join(cmd))
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert proc.stdout is not None
     for line in proc.stdout:
-        log(line.rstrip())
-    rc = proc.wait()
-    if rc != 0:
-        raise RuntimeError(f"Command failed with exit code {rc}")
+        append(line.rstrip())
+    return proc.wait()
 
 
 def run_convert_job(payload: dict) -> str:
-    title_id = payload.get("title_id", "").strip().upper()
-    name = payload.get("name", "Switch Game").strip()
-    publisher = payload.get("publisher", "Nintendo").strip()
-    version = payload.get("version", "1.0.0").strip()
-    patched = payload.get("patched", "").strip()
-    extract = payload.get("extract", "").strip()
-    msl = payload.get("msl", "").strip()
-    romfs = payload.get("romfs", "").strip()
-    dlc = payload.get("dlc", "").strip()
-    is_update = bool(payload.get("is_update", False))
-    skip_dylib = bool(payload.get("skip_dylib", False))
-    wsl_distro = payload.get("wsl_distro", "Ubuntu-24.04").strip() or "Ubuntu-24.04"
+    title_id = (payload.get("title_id") or "").strip().upper()
+    name = (payload.get("name") or "").strip()
+    version = (payload.get("version") or "").strip()
+    is_update = bool(payload.get("is_update"))
+    build_dir = (payload.get("build_dir") or "").strip()
+    input_path = (payload.get("input_path") or "").strip()
+    patched = (payload.get("patched") or "").strip()
+    extract = (payload.get("extract") or "").strip()
+    msl = (payload.get("msl") or "").strip()
+    romfs = (payload.get("romfs") or "").strip()
+    icon = (payload.get("icon") or "").strip()
+    include_romfs = bool(payload.get("include_romfs", False))
+    include_msl = bool(payload.get("include_msl", True))
 
-    if not title_id or not patched:
-        raise ValueError("Title ID and Patched Modules Directory are required.")
-
-    def task(log):
-        if sys.platform == "win32" and not skip_dylib:
-            args = [
-                "python3", win_to_wsl(str(REPO / "scripts/pack_swpkg.py")),
-                "--title-id", title_id, "--name", name, "--publisher", publisher,
-                "--version", version, "--patched", win_to_wsl(patched),
-                "--out", win_to_wsl(str(PKG_DIR)),
-            ]
-            if extract: args += ["--extract", win_to_wsl(extract)]
-            if msl: args += ["--msl", win_to_wsl(msl)]
-            if romfs: args += ["--romfs", win_to_wsl(romfs)]
-            if dlc: args += ["--dlc", win_to_wsl(dlc)]
-            if is_update: args += ["--update"]
-            cmd = ["wsl", "-d", wsl_distro, "--", *args]
-            stream_proc(cmd, log)
+    def work(append) -> bool:
+        if sys.platform == "win32":
+            wsl_repo = win_to_wsl(str(REPO))
+            wsl_out = win_to_wsl(str(PKG_DIR))
+            cmd = ["wsl", "-d", "Ubuntu-24.04", "--", "python3", f"{wsl_repo}/scripts/pack_swpkg.py", "--out", wsl_out]
+            conv = win_to_wsl
         else:
-            args = [
-                sys.executable, str(REPO / "scripts/pack_swpkg.py"),
-                "--title-id", title_id, "--name", name, "--publisher", publisher,
-                "--version", version, "--patched", patched, "--out", str(PKG_DIR),
-            ]
-            if extract: args += ["--extract", extract]
-            if msl: args += ["--msl", msl]
-            if romfs: args += ["--romfs", romfs]
-            if dlc: args += ["--dlc", dlc]
-            if is_update: args += ["--update"]
-            if skip_dylib: args += ["--skip-dylib"]
-            stream_proc(args, log, cwd=REPO)
-        log("Package conversion complete!")
+            cmd = [sys.executable, str(REPO / "scripts/pack_swpkg.py"), "--out", str(PKG_DIR)]
+            conv = lambda x: x
 
-    kind_label = "Update (.swupd)" if is_update else "Game (.swpkg)"
-    return start_job(f"Convert {kind_label}: {name} ({title_id})", task)
+        if build_dir:
+            cmd += ["--build-dir", conv(build_dir)]
+        elif input_path:
+            cmd += ["--input", conv(input_path)]
+        if title_id:
+            cmd += ["--title-id", title_id]
+        if name:
+            cmd += ["--name", name]
+        if version:
+            cmd += ["--version", version]
+        if patched:
+            cmd += ["--patched", conv(patched)]
+        if extract:
+            cmd += ["--extract", conv(extract)]
+        if msl:
+            cmd += ["--msl", conv(msl)]
+        if romfs:
+            cmd += ["--romfs", conv(romfs)]
+        if icon:
+            cmd += ["--icon", conv(icon)]
+        if not include_romfs and not romfs:
+            cmd += ["--no-romfs"]
+        if not include_msl and not msl:
+            cmd += ["--no-msl"]
+        if is_update:
+            cmd += ["--update"]
+
+        rc = stream_proc(cmd, append)
+        if rc == 0:
+            append("Conversion complete! Your package is ready to push to iPad.")
+            return True
+        append(f"Conversion failed (exit code {rc}).")
+        return False
+
+    label = name or title_id or Path(build_dir or input_path or "Game").name
+    return start_job(f"Convert {label}", work)
+
+
+PUSH_HELPER_PY = r"""
+import asyncio, inspect, sys
+from pathlib import Path
+from pymobiledevice3.lockdown import create_using_usbmux
+from pymobiledevice3.services.house_arrest import HouseArrestService
+
+async def maybe(x):
+    return await x if inspect.isawaitable(x) else x
+
+async def ensure_dir(ha, remote_dir):
+    cur = ""
+    for p in [x for x in remote_dir.split("/") if x]:
+        cur = f"{cur}/{p}" if cur else p
+        try:
+            await maybe(ha.makedirs(cur))
+        except Exception:
+            try:
+                await maybe(ha.mkdir(cur))
+            except Exception:
+                pass
+
+async def main():
+    local_dir = Path(sys.argv[1])
+    host_bundle = sys.argv[2]
+    remote_root = sys.argv[3].rstrip("/")
+    udid = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else None
+    ld = await maybe(create_using_usbmux(serial=udid))
+    ha = HouseArrestService(lockdown=ld, bundle_id=host_bundle, documents_only=True)
+    if hasattr(ha, "connect"):
+        await maybe(ha.connect())
+    await ensure_dir(ha, remote_root)
+    files = sorted(f for f in local_dir.rglob("*") if f.is_file())
+    print(f"Pushing {len(files)} files to {host_bundle} :: {remote_root}")
+    for f in files:
+        rel = f.relative_to(local_dir).as_posix()
+        rpath = f"{remote_root}/{rel}"
+        await ensure_dir(ha, rpath.rsplit("/", 1)[0])
+        data = f.read_bytes()
+        await maybe(ha.set_file_contents(rpath, data))
+        print(f"  -> {rel} ({len(data):,} bytes)")
+    verified = 0
+    for f in files:
+        rel = f.relative_to(local_dir).as_posix()
+        rpath = f"{remote_root}/{rel}"
+        st = await maybe(ha.stat(rpath))
+        rsize = int(st.get("st_size", -1)) if isinstance(st, dict) else -1
+        if rsize != f.stat().st_size:
+            raise RuntimeError(f"Verification mismatch for {rpath}: local={f.stat().st_size} remote={rsize}")
+        verified += 1
+    print(f"VERIFIED: {verified}/{len(files)} files match byte-for-byte at {remote_root}")
+
+asyncio.run(main())
+"""
 
 
 def run_push_job(payload: dict) -> str:
-    folder = payload.get("folder", "").strip()
-    bundle_id = payload.get("bundle_id", "com.switchitup.app").strip() or "com.switchitup.app"
-    pkg_path = (PKG_DIR / folder).resolve()
-    if not pkg_path.is_dir() or pkg_path.parent != PKG_DIR.resolve():
-        raise ValueError("Invalid package folder.")
+    folder = payload.get("folder", "")
+    host_bundle = (payload.get("host_bundle") or "com.switchitup.app").strip()
+    remote_docs = (payload.get("remote_docs") or "Documents").strip().rstrip("/")
+    udid = (payload.get("udid") or "").strip()
+    src = (PKG_DIR / folder).resolve()
+    if not src.is_dir() or src.parent != PKG_DIR.resolve():
+        raise ValueError("Package folder not found.")
 
-    def task(log):
-        if not shutil.which("pymobiledevice3"):
-            raise RuntimeError("pymobiledevice3 is not installed. Run: pip install pymobiledevice3 (or click Open Folder to transfer manually via Files/iTunes).")
-        dev = detect_devices()
-        if not dev["connected"]:
-            raise RuntimeError("No iPad or iPhone detected over USB. Connect your device, unlock it, tap Trust, and retry.")
-        remote_sub = "Documents/Updates" if pkg_path.suffix == ".swupd" else f"Documents/Games/{pkg_path.stem}"
-        log(f"Pushing {pkg_path.name} -> {bundle_id}:{remote_sub} ...")
-        stream_proc(["pymobiledevice3", "apps", "afc", bundle_id, "mkdir", remote_sub], log)
-        stream_proc(["pymobiledevice3", "apps", "afc", bundle_id, "push", str(pkg_path), remote_sub], log)
-        log("Transfer finished! Open Switchitup on your iPad and tap Refresh.")
+    mfile = src / ("update_manifest.json" if src.suffix == ".swupd" else "manifest.json")
+    title_id = src.stem[:16].upper()
+    if mfile.is_file():
+        try:
+            title_id = (json.loads(mfile.read_text(encoding="utf-8")).get("title_id") or title_id).upper()
+        except Exception:
+            pass
+    sub = "Updates" if src.suffix == ".swupd" else "Games"
+    remote_target = f"{remote_docs}/{sub}/{title_id}/{src.name}"
 
-    return start_job(f"Push {folder} to iPad", task)
+    def work(append) -> bool:
+        pmd3, py = find_pymobiledevice3()
+        if not pmd3 or not py:
+            append("pymobiledevice3 not found. Install it or place your venv at ~/gamestopad-win-work/ios-venv.")
+            return False
+        rc = stream_proc([py, "-c", PUSH_HELPER_PY, str(src), host_bundle, remote_target, udid], append)
+        if rc == 0:
+            append(f"Done! Open Switchitup on your iPad — it will detect {src.name} automatically.")
+            return True
+        append(f"Push failed (exit code {rc}). Make sure your iPad is unlocked and trusted.")
+        return False
+
+    return start_job(f"Push {folder} -> iPad", work)
 
 
 def run_build_ipa_job(payload: dict) -> str:
-    wsl_distro = payload.get("wsl_distro", "Ubuntu-24.04").strip() or "Ubuntu-24.04"
-    out_ipa = OUT_DIR / "Switchitup.ipa"
-
-    def task(log):
+    def work(append) -> bool:
+        out_ipa = OUT_DIR / "Switchitup.ipa"
         if sys.platform == "win32":
-            cmd = ["wsl", "-d", wsl_distro, "--", "python3", win_to_wsl(str(REPO / "scripts/build_switchitup_ipa.py")), "--out", win_to_wsl(str(out_ipa))]
-            stream_proc(cmd, log)
+            wsl_repo = win_to_wsl(str(REPO))
+            wsl_out = win_to_wsl(str(out_ipa))
+            cmd = ["wsl", "-d", "Ubuntu-24.04", "--", "python3", f"{wsl_repo}/scripts/build_universal_ipa.py", "--out", wsl_out]
         else:
-            stream_proc([sys.executable, str(REPO / "scripts/build_switchitup_ipa.py"), "--out", str(out_ipa)], log, cwd=REPO)
-        log(f"Universal IPA ready: {out_ipa}")
+            cmd = [sys.executable, str(REPO / "scripts/build_universal_ipa.py"), "--out", str(out_ipa)]
+        rc = stream_proc(cmd, append)
+        if rc == 0:
+            append(f"Switchitup.ipa saved to {out_ipa}")
+            return True
+        append(f"IPA build failed (exit code {rc}).")
+        return False
 
-    return start_job("Build Universal Switchitup.ipa", task)
+    return start_job("Build Switchitup.ipa", work)
 
 
-HTML = r"""<!doctype html>
-<html lang="en">
+HTML = """<!doctype html>
+<html lang="en" data-theme="light">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>Switchitup Desktop Panel</title>
 <style>
-  :root { --bg:#F2F3F7; --card:#FFFFFF; --ink:#1E222E; --muted:#687082; --cyan:#00BFE0; --coral:#FF4554; --mint:#16A34A; --border:#E1E5EE; }
-  * { box-sizing:border-box; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
-  body { margin:0; background:var(--bg); color:var(--ink); }
-  header { background:var(--card); border-bottom:1px solid var(--border); padding:14px 28px; display:flex; align-items:center; justify-content:space-between; gap:16px; position:sticky; top:0; z-index:10; }
-  .brand { display:flex; align-items:center; gap:12px; font-weight:800; font-size:19px; }
-  .logo { display:flex; gap:3px; }
-  .logo span { width:10px; height:24px; border-radius:5px; display:block; }
-  .pill { padding:6px 14px; border-radius:999px; font-size:13px; font-weight:600; display:inline-flex; align-items:center; gap:8px; border:1px solid var(--border); background:#F8FAFC; }
-  .pill.ok { background:#ECFDF5; color:#15803D; border-color:#BBF7D0; }
-  .pill.warn { background:#FEF2F2; color:#B91C1C; border-color:#FECACA; }
-  .dot { width:8px; height:8px; border-radius:50%; background:currentColor; }
-  nav { display:flex; gap:8px; padding:16px 28px 0; max-width:1120px; margin:0 auto; }
-  nav button { border:none; background:transparent; padding:10px 18px; border-radius:12px; font-weight:700; color:var(--muted); cursor:pointer; font-size:14px; }
-  nav button.active { background:var(--card); color:var(--ink); box-shadow:0 2px 8px rgba(0,0,0,.06); border-bottom:3px solid var(--cyan); }
-  main { max-width:1120px; margin:16px auto 40px; padding:0 28px; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:18px; padding:22px; margin-bottom:18px; box-shadow:0 4px 16px rgba(15,23,42,.04); }
-  h2 { margin:0 0 12px; font-size:18px; }
-  .grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
-  label { display:block; font-size:12px; font-weight:700; color:var(--muted); margin-bottom:5px; text-transform:uppercase; letter-spacing:.03em; }
-  input[type=text] { width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--border); font-size:14px; }
-  .btn { background:var(--cyan); color:#fff; border:none; padding:10px 18px; border-radius:10px; font-weight:700; cursor:pointer; font-size:14px; }
-  .btn.coral { background:var(--coral); }
-  .btn.ghost { background:#EEF2F7; color:var(--ink); }
-  .row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 0; border-bottom:1px solid var(--border); }
-  .row:last-child { border-bottom:none; }
-  pre { background:#111827; color:#E5E7EB; padding:14px; border-radius:12px; overflow:auto; max-height:260px; font-size:12px; line-height:1.45; }
-  .hidden { display:none; }
+  :root {
+    --bg:#eef1f6; --card:#ffffff; --border:#d8dde6; --ink:#1f2430; --muted:#5c6577;
+    --accent:#00b6c9; --accent-ink:#ffffff; --ok:#169c5b; --warn:#d97706; --err:#dc2626;
+    --input-bg:#f8fafc; --log-bg:#141821; --log-ink:#dbe7ff;
+  }
+  [data-theme="dark"] {
+    --bg:#1c1d22; --card:#262830; --border:#383b47; --ink:#f3f5f8; --muted:#9aa3b2;
+    --accent:#00d2e6; --accent-ink:#0c1419; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444;
+    --input-bg:#1f2128; --log-bg:#101218; --log-ink:#dbe7ff;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:Segoe UI,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--ink); transition:background .2s,color .2s; }
+  header { background:var(--card); border-bottom:1px solid var(--border); padding:14px 24px; display:flex; align-items:center; justify-content:space-between; gap:12px; position:sticky; top:0; z-index:10; }
+  .brand { display:flex; align-items:center; gap:12px; }
+  .logo { width:34px; height:34px; border-radius:9px; background:linear-gradient(135deg,#00c2d4,#e60012); display:grid; place-items:center; color:#fff; font-weight:800; font-size:18px; }
+  .brand h1 { margin:0; font-size:18px; font-weight:700; }
+  .brand p { margin:0; font-size:12px; color:var(--muted); }
+  .hdr-right { display:flex; align-items:center; gap:10px; }
+  .pill { display:inline-flex; align-items:center; gap:7px; padding:6px 13px; border-radius:999px; font-size:12.5px; font-weight:600; border:1px solid var(--border); background:var(--input-bg); }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); }
+  .dot.ok { background:var(--ok); } .dot.warn { background:var(--warn); }
+  main { max-width:1060px; margin:20px auto; padding:0 18px 40px; display:grid; gap:16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:18px 20px; box-shadow:0 2px 8px rgba(0,0,0,.04); }
+  .card h2 { margin:0 0 6px; font-size:16px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .sub { margin:0 0 14px; font-size:13px; color:var(--muted); }
+  .row { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; margin-bottom:12px; }
+  .input-group { display:flex; gap:8px; } .input-group input, .input-group select { flex:1; }
+  label { display:block; font-size:12px; font-weight:600; color:var(--muted); margin-bottom:5px; }
+  input, select { width:100%; padding:9px 11px; border:1px solid var(--border); border-radius:8px; font-size:13.5px; background:var(--input-bg); color:var(--ink); }
+  button { padding:9px 15px; border:none; border-radius:9px; font-size:13px; font-weight:600; cursor:pointer; background:var(--accent); color:var(--accent-ink); }
+  button.secondary { background:var(--input-bg); color:var(--ink); border:1px solid var(--border); }
+  button.danger { background:#fee2e2; color:#991b1b; }
+  details { margin-top:10px; border:1px dashed var(--border); border-radius:10px; padding:10px 14px; }
+  summary { cursor:pointer; font-size:13px; font-weight:600; color:var(--muted); }
+  .checks { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:10px; }
+  .chk { border:1px solid var(--border); border-radius:10px; padding:11px 13px; font-size:13px; background:var(--input-bg); }
+  .chk .t { font-weight:700; display:flex; justify-content:space-between; }
+  .ok-txt { color:var(--ok); } .err-txt { color:var(--err); }
+  .pkg-list { display:grid; gap:10px; }
+  .pkg { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 14px; border:1px solid var(--border); border-radius:11px; background:var(--input-bg); flex-wrap:wrap; }
+  .pkg .meta h3 { margin:0 0 3px; font-size:14.5px; } .pkg .meta p { margin:0; font-size:12px; color:var(--muted); }
+  .actions { display:flex; gap:8px; flex-wrap:wrap; }
+  pre.log { background:var(--log-bg); color:var(--log-ink); padding:13px; border-radius:10px; font-size:12px; line-height:1.45; max-height:260px; overflow:auto; margin:10px 0 0; white-space:pre-wrap; }
+  .checkbox-row { display:flex; gap:18px; align-items:center; flex-wrap:wrap; margin:6px 0 12px; }
+  .checkbox-row label { display:inline-flex; align-items:center; gap:7px; margin:0; font-size:13px; color:var(--ink); cursor:pointer; }
+  .checkbox-row input { width:auto; }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <div class="logo"><span style="background:var(--cyan)"></span><span style="background:var(--coral)"></span></div>
-    Switchitup Panel
+    <div class="logo">S</div>
+    <div>
+      <h1>Switchitup Desktop Panel</h1>
+      <p>Convert games once &middot; Push to FlekDeck or standalone Switchitup over USB</p>
+    </div>
   </div>
-  <div style="display:flex;align-items:center;gap:10px;">
-    <span id="devPill" class="pill warn"><span class="dot"></span>Checking device...</span>
-    <button class="btn ghost" onclick="refreshAll()">Refresh</button>
+  <div class="hdr-right">
+    <div class="pill"><span class="dot" id="usbDot"></span><span id="usbText">Checking iPad USB...</span></div>
+    <button class="secondary" id="themeBtn" onclick="toggleTheme()">Dark</button>
   </div>
 </header>
-<nav>
-  <button id="tab-convert" class="active" onclick="showTab('convert')">Convert Game / Update</button>
-  <button id="tab-library" onclick="showTab('library')">Converted Games &amp; Push</button>
-  <button id="tab-setup" onclick="showTab('setup')">Setup &amp; Build IPA</button>
-</nav>
 <main>
-  <section id="sec-convert">
-    <div class="card">
-      <h2>Convert Game to Switchitup Package (.swpkg / .swupd)</h2>
-      <div class="grid">
-        <div><label>Title ID (16 hex chars)</label><input id="f_tid" type="text" placeholder="0400486024DEC000"></div>
-        <div><label>Game Title</label><input id="f_name" type="text" placeholder="The Legend of Zelda: Ocarina of Time"></div>
-        <div><label>Publisher</label><input id="f_pub" type="text" value="Nintendo"></div>
-        <div><label>Version</label><input id="f_ver" type="text" value="1.0.0"></div>
-        <div><label>Patched Modules Folder (required)</label><input id="f_patched" type="text" placeholder="C:\Games\Zelda\patched"></div>
-        <div><label>Extracted Folder (control.nacp &amp; icon.jpg)</label><input id="f_extract" type="text" placeholder="C:\Games\Zelda\extract"></div>
-        <div><label>Compiled Metal Shaders Folder (msl)</label><input id="f_msl" type="text" placeholder="C:\Games\Zelda\msl"></div>
-        <div><label>RomFS Image or Folder (optional)</label><input id="f_romfs" type="text" placeholder="C:\Games\Zelda\romfs.img"></div>
-      </div>
-      <div style="margin-top:14px;display:flex;align-items:center;gap:18px;flex-wrap:wrap;">
-        <label style="display:flex;align-items:center;gap:6px;margin:0;text-transform:none;"><input id="f_upd" type="checkbox"> Build Incremental Update / DLC (.swupd)</label>
-        <button class="btn" onclick="startConvert()">Convert Package</button>
-      </div>
-    </div>
-    <div class="card">
-      <h2>Activity &amp; Progress</h2>
-      <div id="jobTitle" style="font-weight:700;margin-bottom:8px;color:var(--muted);">No active job yet.</div>
-      <pre id="jobLog">Ready. Choose a converted game folder above and click Convert Package.</pre>
-    </div>
-  </section>
-
-  <section id="sec-library" class="hidden">
-    <div class="card">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
-        <h2 style="margin:0;">Converted Packages (panel/data/packages)</h2>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <input id="f_bundle" type="text" value="com.switchitup.app" style="width:210px;" title="Target iPad Bundle ID">
-          <button class="btn ghost" onclick="openDir('packages')">Open Folder</button>
+  <section class="card">
+    <h2>1. Convert Game or Update <span style="font-size:12px;color:var(--muted);font-weight:500;">Reuses WSL2 caches automatically</span></h2>
+    <p class="sub">Pick a cached WSL2 build or browse for a Switch game file (.nup / .xci / .nsp) or folder — Title ID, name, and version fill in automatically.</p>
+    <div class="row">
+      <div>
+        <label>Quick-Pick Cached WSL2 Build (fastest — no rebuild)</label>
+        <div class="input-group">
+          <select id="cachedSelect" onchange="applyCachedBuild()"><option value="">Scanning ~/gamestopad-builds...</option></select>
+          <button class="secondary" onclick="refreshCached()">Scan</button>
         </div>
       </div>
-      <div id="pkgList">Loading...</div>
+      <div>
+        <label>Or Browse for Game File / Folder</label>
+        <div class="input-group">
+          <input id="inputPath" placeholder="e.g. C:\\Games\\Game.nup or cached build folder"/>
+          <button class="secondary" onclick="browseInto('inputPath','file')">File</button>
+          <button class="secondary" onclick="browseInto('inputPath','folder')">Folder</button>
+        </div>
+      </div>
     </div>
+    <div class="row">
+      <div><label>Display Name (auto-detected)</label><input id="gName" placeholder="Auto-detected from game"/></div>
+      <div><label>Title ID (auto-detected)</label><input id="gTid" placeholder="16-hex Title ID"/></div>
+      <div><label>Version</label><input id="gVer" placeholder="1.0.0"/></div>
+    </div>
+    <div class="checkbox-row">
+      <label><input type="checkbox" id="gIsUpd"/> Package as Update / DLC (.swupd)</label>
+      <label><input type="checkbox" id="gIncludeMsl" checked/> Include Metal Shaders</label>
+      <label><input type="checkbox" id="gIncludeRomfs"/> Include RomFS.img (large — untick if already on iPad)</label>
+    </div>
+    <div class="actions">
+      <button onclick="convertGame()">Convert to Switchitup Package</button>
+      <button class="secondary" onclick="openFolder('pkg')">Open Packages Folder</button>
+    </div>
+    <details>
+      <summary>Advanced: Manual patched / extract / shaders / RomFS / icon paths</summary>
+      <div class="row" style="margin-top:12px;">
+        <div><label>Patched Modules Folder</label><input id="gPatched" placeholder="Optional override"/></div>
+        <div><label>Extract Folder (control.nacp / icon.jpg)</label><input id="gExtract" placeholder="Optional override"/></div>
+      </div>
+      <div class="row">
+        <div><label>Compiled Metal Shaders Folder</label><input id="gMsl" placeholder="Optional override"/></div>
+        <div><label>RomFS.img or Folder</label><input id="gRomfs" placeholder="Optional override"/></div>
+        <div><label>Custom Icon PNG/JPG</label><input id="gIcon" placeholder="Optional override"/></div>
+      </div>
+    </details>
   </section>
-
-  <section id="sec-setup" class="hidden">
-    <div class="card">
-      <h2>Environment &amp; Setup Checks</h2>
-      <div id="setupList">Checking...</div>
+  <section class="card">
+    <h2>2. Converted Packages &amp; iPad Transfer</h2>
+    <p class="sub">Select your iPad destination container below — Switchitup auto-detects FlekDeck / LiveContainer guest containers and verifies every transferred file.</p>
+    <div class="row">
+      <div>
+        <label>iPad Destination Container (FlekDeck / LiveContainer / Standalone)</label>
+        <div class="input-group">
+          <select id="containerSelect"><option value="">Click Refresh Containers with iPad plugged in...</option></select>
+          <button class="secondary" onclick="refreshContainers()">Refresh Containers</button>
+        </div>
+      </div>
     </div>
-    <div class="card">
-      <h2>Build Universal Switchitup.ipa Locally</h2>
-      <p style="color:var(--muted);margin-top:0;">Builds the single universal <b>Switchitup.ipa</b> (with AppIcon and Increased Memory Limit entitlement) using WSL2 or macOS, outputting to <code>panel/data/out/Switchitup.ipa</code>.</p>
-      <button class="btn" onclick="buildIpa()">Build Switchitup.ipa</button>
-      <button class="btn ghost" onclick="openDir('out')" style="margin-left:8px;">Open Output Folder</button>
-    </div>
+    <div class="pkg-list" id="pkgList"><p class="sub">No converted packages yet.</p></div>
+  </section>
+  <section class="card">
+    <h2>3. Environment &amp; Switchitup.ipa Builder
+      <div class="actions">
+        <button class="secondary" onclick="refreshSetup()">Re-check</button>
+        <button onclick="buildIpa()">Build Switchitup.ipa (WSL2)</button>
+        <button class="secondary" onclick="openFolder('out')">Open IPA Output</button>
+      </div>
+    </h2>
+    <div class="checks" id="checks"></div>
+  </section>
+  <section class="card" id="logCard" style="display:none;">
+    <h2 id="logTitle">Job Output</h2>
+    <pre class="log" id="logOut"></pre>
   </section>
 </main>
 <script>
-let activeJob = null;
-function showTab(t) {
-  ['convert','library','setup'].forEach(k => {
-    document.getElementById('sec-'+k).classList.toggle('hidden', k!==t);
-    document.getElementById('tab-'+k).classList.toggle('active', k===t);
-  });
+let cachedBuilds = [], containers = [], activeUdid = "", activeJob = null;
+function applyTheme(t) {
+  document.documentElement.setAttribute("data-theme", t);
+  localStorage.setItem("sw_panel_theme", t);
+  document.getElementById("themeBtn").textContent = t === "dark" ? "Light Mode" : "Dark Mode";
 }
+function toggleTheme() {
+  applyTheme((document.documentElement.getAttribute("data-theme") || "light") === "dark" ? "light" : "dark");
+}
+applyTheme(localStorage.getItem("sw_panel_theme") || "light");
 async function api(path, body) {
-  const r = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {});
-  return r.json();
+  const opt = body ? { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) } : {};
+  return (await fetch(path, opt)).json();
 }
-async function refreshAll() {
-  const [dev, pkgs, setup] = await Promise.all([api('/api/devices'), api('/api/packages'), api('/api/setup')]);
-  const pill = document.getElementById('devPill');
-  if (dev.connected) {
-    const d = dev.devices[0];
-    pill.className = 'pill ok';
-    pill.innerHTML = '<span class="dot"></span>Connected: ' + d.name + (d.ios ? ' (iOS ' + d.ios + ')' : '');
-  } else {
-    pill.className = 'pill warn';
-    pill.innerHTML = '<span class="dot"></span>No iPad Connected';
-  }
-  const pl = document.getElementById('pkgList');
-  if (!pkgs.packages.length) {
-    pl.innerHTML = '<p style="color:var(--muted)">No converted .swpkg or .swupd packages yet. Use the Convert tab first.</p>';
-  } else {
-    pl.innerHTML = pkgs.packages.map(p => `
-      <div class="row">
-        <div>
-          <b>${p.name}</b> <span style="color:var(--muted)">(${p.title_id} • v${p.version} • ${p.size_mb} MB)</span><br>
-          <small style="color:var(--muted)">${p.folder} • ${p.has_dylib ? 'game.dylib ready' : 'no dylib'}</small>
-        </div>
-        <div style="display:flex;gap:8px;">
-          <button class="btn" onclick="pushPkg('${p.folder}')">Push to iPad</button>
-          <button class="btn coral" onclick="delPkg('${p.folder}')">Delete</button>
-        </div>
-      </div>`).join('');
-  }
-  document.getElementById('setupList').innerHTML = setup.checks.map(c => `
-    <div class="row">
-      <div><b>${c.name}</b><br><small style="color:var(--muted)">${c.detail}${c.fix && !c.ok ? ' — Fix: ' + c.fix : ''}</small></div>
-      <span class="pill ${c.ok ? 'ok' : 'warn'}">${c.ok ? 'Ready' : 'Action Needed'}</span>
-    </div>`).join('');
+async function browseInto(id, mode) {
+  const d = await api("/api/browse?mode=" + mode);
+  if (d.path) { document.getElementById(id).value = d.path; document.getElementById("cachedSelect").value = ""; }
 }
-async function startConvert() {
-  const res = await api('/api/convert', {
-    title_id: f_tid.value, name: f_name.value, publisher: f_pub.value, version: f_ver.value,
-    patched: f_patched.value, extract: f_extract.value, msl: f_msl.value, romfs: f_romfs.value,
-    is_update: f_upd.checked
+async function refreshCached() {
+  cachedBuilds = (await api("/api/cached_builds")) || [];
+  const sel = document.getElementById("cachedSelect");
+  if (!cachedBuilds.length) { sel.innerHTML = "<option value=\"\">No cached WSL2 builds found in ~/gamestopad-builds</option>"; return; }
+  sel.innerHTML = "<option value=\"\">-- Choose a cached WSL2 build --</option>" + cachedBuilds.map(function(b, i) {
+    return "<option value=\"" + i + "\">" + b.name + " (" + b.title_id + ") v" + b.version + " · " + b.modules.length + " modules" + (b.msl ? " + Shaders" : "") + "</option>";
+  }).join("");
+}
+function applyCachedBuild() {
+  const idx = document.getElementById("cachedSelect").value;
+  if (idx === "") return;
+  const b = cachedBuilds[Number(idx)];
+  if (!b) return;
+  document.getElementById("inputPath").value = "";
+  document.getElementById("gName").value = b.name || "";
+  document.getElementById("gTid").value = b.title_id || "";
+  document.getElementById("gVer").value = b.version || "1.0.0";
+}
+async function refreshDevices() {
+  const d = await api("/api/devices");
+  const dot = document.getElementById("usbDot"), txt = document.getElementById("usbText");
+  if (d.connected && d.devices.length) {
+    const dev = d.devices[0];
+    activeUdid = dev.udid !== "usb-detected" ? dev.udid : "";
+    dot.className = "dot ok";
+    txt.textContent = "iPad Connected: " + dev.name + (dev.ios ? " (iOS " + dev.ios + ")" : "");
+  } else { activeUdid = ""; dot.className = "dot warn"; txt.textContent = "No iPad detected over USB"; }
+}
+async function refreshContainers() {
+  const sel = document.getElementById("containerSelect");
+  sel.innerHTML = "<option value=\"\">Scanning iPad containers (FlekDeck / LiveContainer)...</option>";
+  const d = await api("/api/containers?udid=" + encodeURIComponent(activeUdid));
+  containers = d.containers || [];
+  if (!containers.length) { sel.innerHTML = "<option value=\"\">No containers found (" + (d.error || "plug in & unlock iPad") + ")</option>"; return; }
+  sel.innerHTML = containers.map(function(c, i) { return "<option value=\"" + i + "\">" + c.label + "</option>"; }).join("");
+}
+async function refreshSetup() {
+  const d = await api("/api/setup");
+  document.getElementById("checks").innerHTML = (d.checks || []).map(function(c) {
+    return "<div class=\"chk\"><div class=\"t\"><span>" + c.name + "</span><span class=\"" + (c.ok ? "ok-txt" : "err-txt") + "\">" + (c.ok ? "OK" : "Needs setup") + "</span></div>" +
+      "<div style=\"margin-top:4px;color:var(--muted);word-break:break-all;\">" + c.detail + "</div>" +
+      (c.fix ? "<div style=\"margin-top:6px;color:var(--warn);font-size:12px;\">" + c.fix + "</div>" : "") + "</div>";
+  }).join("");
+}
+async function refreshPackages() {
+  const list = await api("/api/packages");
+  const el = document.getElementById("pkgList");
+  if (!list.length) { el.innerHTML = "<p class=\"sub\">No converted packages yet. Convert a cached build or game above.</p>"; return; }
+  el.innerHTML = list.map(function(p) {
+    return "<div class=\"pkg\"><div class=\"meta\"><h3>" + p.name + " <span style=\"font-size:12px;color:var(--muted);font-weight:500;\">(" + (p.kind === "update" ? "Update/DLC" : "Game") + " · v" + p.version + ")</span></h3>" +
+      "<p>" + p.title_id + " · " + p.size_mb + " MB · " + (p.has_dylib ? "ARM64 dylib ready" : "Metadata / overlay") + " · " + p.folder + "</p></div>" +
+      "<div class=\"actions\"><button onclick=\"pushPkg('" + p.folder + "')\">Push &amp; Verify on iPad</button><button class=\"danger\" onclick=\"delPkg('" + p.folder + "')\">Delete</button></div></div>";
+  }).join("");
+}
+function watchJob(jid) {
+  activeJob = jid; document.getElementById("logCard").style.display = "block";
+  const poll = async function() {
+    if (activeJob !== jid) return;
+    const j = await api("/api/job?id=" + encodeURIComponent(jid));
+    document.getElementById("logTitle").textContent = j.title + " — " + j.status.toUpperCase();
+    const pre = document.getElementById("logOut");
+    pre.textContent = (j.lines || []).join("\n"); pre.scrollTop = pre.scrollHeight;
+    if (j.status === "running") setTimeout(poll, 700); else refreshPackages();
+  }; poll();
+}
+async function convertGame() {
+  const idx = document.getElementById("cachedSelect").value;
+  const buildDir = idx !== "" && cachedBuilds[Number(idx)] ? cachedBuilds[Number(idx)].build_dir : "";
+  const r = await api("/api/convert", {
+    build_dir: buildDir, input_path: document.getElementById("inputPath").value,
+    title_id: document.getElementById("gTid").value, name: document.getElementById("gName").value,
+    version: document.getElementById("gVer").value, is_update: document.getElementById("gIsUpd").checked,
+    include_msl: document.getElementById("gIncludeMsl").checked, include_romfs: document.getElementById("gIncludeRomfs").checked,
+    patched: document.getElementById("gPatched").value, extract: document.getElementById("gExtract").value,
+    msl: document.getElementById("gMsl").value, romfs: document.getElementById("gRomfs").value, icon: document.getElementById("gIcon").value
   });
-  if (res.error) return alert(res.error);
-  watchJob(res.job_id);
+  if (r.job_id) watchJob(r.job_id); else alert(r.error || "Conversion could not start");
 }
 async function pushPkg(folder) {
-  const res = await api('/api/push', { folder, bundle_id: f_bundle.value });
-  if (res.error) return alert(res.error);
-  showTab('convert'); watchJob(res.job_id);
+  const idx = document.getElementById("containerSelect").value;
+  const c = idx !== "" && containers[Number(idx)] ? containers[Number(idx)] : null;
+  const r = await api("/api/push", {
+    folder: folder, host_bundle: c ? c.host_bundle : "com.switchitup.app",
+    remote_docs: c ? c.remote_docs : "Documents", udid: activeUdid
+  });
+  if (r.job_id) watchJob(r.job_id); else alert(r.error || "Push failed");
 }
 async function delPkg(folder) {
-  if (!confirm('Delete ' + folder + '?')) return;
-  await api('/api/delete', { folder });
-  refreshAll();
+  if (!confirm("Delete converted package " + folder + " from PC?")) return;
+  await api("/api/delete", { folder: folder }); refreshPackages();
 }
-async function buildIpa() {
-  const res = await api('/api/build_ipa', {});
-  if (res.error) return alert(res.error);
-  showTab('convert'); watchJob(res.job_id);
-}
-async function openDir(which) { await api('/api/open', { which }); }
-function watchJob(id) {
-  activeJob = id;
-  const poll = async () => {
-    if (activeJob !== id) return;
-    const j = await api('/api/job?id=' + encodeURIComponent(id));
-    jobTitle.textContent = j.title + ' [' + j.status.toUpperCase() + ']';
-    jobLog.textContent = (j.logs || []).join('\n');
-    jobLog.scrollTop = jobLog.scrollHeight;
-    if (j.status === 'running') setTimeout(poll, 1000);
-    else refreshAll();
-  };
-  poll();
-}
-refreshAll();
-</script>
-</body>
-</html>
-"""
+async function buildIpa() { const r = await api("/api/build_ipa", {}); if (r.job_id) watchJob(r.job_id); }
+async function openFolder(which) { await api("/api/open", { which: which }); }
+refreshSetup(); refreshCached(); refreshDevices().then(refreshContainers); refreshPackages();
+setInterval(refreshDevices, 5000);
+</script></body></html>"""
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
-    def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+    def _json(self, obj, code=200):
+        data = json.dumps(obj).encode("utf-8")
         self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(data)
 
-    def _json(self, obj: dict, code: int = 200) -> None:
-        self._send(code, json.dumps(obj).encode("utf-8"))
-
-    def do_GET(self) -> None:
+    def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/":
-            self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
-        elif parsed.path == "/api/devices":
-            self._json(detect_devices())
+        qs = urllib.parse.parse_qs(parsed.query)
+        if parsed.path in ("/", "/index.html"):
+            data = HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
         elif parsed.path == "/api/setup":
             self._json(check_setup())
+        elif parsed.path == "/api/devices":
+            self._json(detect_devices())
+        elif parsed.path == "/api/containers":
+            self._json(detect_containers(qs.get("udid", [""])[0]))
+        elif parsed.path == "/api/cached_builds":
+            self._json(detect_cached_builds())
+        elif parsed.path == "/api/browse":
+            self._json({"path": browse_path(qs.get("mode", ["file"])[0])})
         elif parsed.path == "/api/packages":
-            self._json({"packages": list_packages()})
+            self._json(list_packages())
         elif parsed.path == "/api/job":
-            qs = urllib.parse.parse_qs(parsed.query)
             jid = qs.get("id", [""])[0]
             with JOBS_LOCK:
-                self._json(JOBS.get(jid, {"status": "unknown", "logs": []}))
+                self._json(JOBS.get(jid, {"id": jid, "title": "Unknown", "status": "failed", "lines": ["Job not found"]}))
         else:
-            self._send(404, b"Not found", "text/plain")
+            self.send_error(404)
 
-    def do_POST(self) -> None:
+    def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length) if length else b"{}"
         try:

@@ -1,3 +1,4 @@
+extern void front_ios_return_to_menu(void);
 // Virtual gamepad (Nintendo button positions), physical controllers and keyboards (GameController), handed to the host through dm_input_set and dm_pad_set_player (hle_hid.c, bit layout in dm_input.h).
 //   One unified virtual gamepad layout (Pro Controller style), plus Tap mode in handheld mode, configured in the in-game menu (GameMenu.swift); choices are kept in NSUserDefaults (each game is its own app, so per game); the first launch starts in Tap when the game profile sets pad_layout touch (DM_GAME_PAD_LAYOUT == 2).
 //   The menu button starts at the top centre and can be dragged within the safe area (saved per game; dropping near top centre snaps back to default). DM_MENU_BUTTON selects its idle behaviour (startup-only):
@@ -1099,7 +1100,12 @@ void sw_joycon_split_mode_set(int split) {
     int v = split ? 1 : 0;
     atomic_store(&g_jc_split_mode, v);
     [NSUserDefaults.standardUserDefaults setBool:(v != 0) forKey:@"sw.joycon.split"];
-    dm_pad_players(v ? (pad_slot_mask(&g_slots) | 0x3u) : pad_slot_mask(&g_slots));
+    if (v) {
+        dm_pad_players(pad_slot_mask(&g_slots) | 0x3u);
+    } else {
+        dm_pad_set_player(1, 0, 0, 0, 0, 0);
+        dm_pad_players((pad_slot_mask(&g_slots) & ~0x2u) | 0x1u);
+    }
     LOG("front end: Joy-Con mode -> %s", v ? "Split (2 Sideways: Player 1 + Player 2)" : "Joined Pair (Dual Joy-Con Player 1)");
 }
 
@@ -1119,31 +1125,35 @@ int sw_joycon_pair_state(void) {
 
 static void sw_report_combined_split(GCController *c, GCExtendedGamepad *g) {
     // Software Virtual Split for an iPadOS system-combined Joy-Con (L/R):
-    // Left half -> Player 1 sideways (stick rotated +90 deg, dpad -> sideways face buttons, L/ZL -> SL/SR)
-    // Right half -> Player 2 sideways (stick rotated -90 deg, ABXY -> sideways face buttons, R/ZR -> SL/SR)
+    // Left Joy-Con (Player 1) held horizontally (90° CW):
+    //   Stick: sideways_x = +vertical_y, sideways_y = -vertical_x
+    //   Face buttons (D-pad rotated 90° CW): Up->A(Right), Right->B(Bottom), Left->X(Top), Down->Y(Left)
     uint64_t m1 = 0;
-    if (g.dpad.up.isPressed)    m1 |= 1ull << B_Y;
-    if (g.dpad.down.isPressed)  m1 |= 1ull << B_A;
-    if (g.dpad.left.isPressed)  m1 |= 1ull << B_X;
+    if (g.dpad.up.isPressed)    m1 |= 1ull << B_A;
     if (g.dpad.right.isPressed) m1 |= 1ull << B_B;
+    if (g.dpad.left.isPressed)  m1 |= 1ull << B_X;
+    if (g.dpad.down.isPressed)  m1 |= 1ull << B_Y;
     if (g.leftShoulder.isPressed) m1 |= 1ull << B_L;
     if (g.leftTrigger.isPressed)  m1 |= 1ull << B_R;
     if (g.buttonOptions && g.buttonOptions.isPressed) m1 |= 1ull << B_PLUS;
     if (g.leftThumbstickButton && g.leftThumbstickButton.isPressed) m1 |= 1ull << B_LS;
-    float p1x = -g.leftThumbstick.yAxis.value;
-    float p1y =  g.leftThumbstick.xAxis.value;
+    float p1x =  g.leftThumbstick.yAxis.value;
+    float p1y = -g.leftThumbstick.xAxis.value;
 
+    // Right Joy-Con (Player 2) held horizontally (90° CCW):
+    //   Stick: sideways_x = -vertical_y, sideways_y = +vertical_x
+    //   Face buttons (Nintendo-labelled ABXY rotated 90° CCW): B(Bottom)->A(Right), Y(Left)->B(Bottom), A(Right)->X(Top), X(Top)->Y(Left)
     uint64_t m2 = 0;
-    if (g.buttonX.isPressed) m2 |= 1ull << B_B;
-    if (g.buttonB.isPressed) m2 |= 1ull << B_X;
-    if (g.buttonY.isPressed) m2 |= 1ull << B_A;
-    if (g.buttonA.isPressed) m2 |= 1ull << B_Y;
+    if (g.buttonB.isPressed) m2 |= 1ull << B_A;
+    if (g.buttonY.isPressed) m2 |= 1ull << B_B;
+    if (g.buttonA.isPressed) m2 |= 1ull << B_X;
+    if (g.buttonX.isPressed) m2 |= 1ull << B_Y;
     if (g.rightShoulder.isPressed) m2 |= 1ull << B_L;
     if (g.rightTrigger.isPressed)  m2 |= 1ull << B_R;
     if (g.buttonMenu.isPressed)    m2 |= 1ull << B_PLUS;
     if (g.rightThumbstickButton && g.rightThumbstickButton.isPressed) m2 |= 1ull << B_LS;
-    float p2x =  g.rightThumbstick.yAxis.value;
-    float p2y = -g.rightThumbstick.xAxis.value;
+    float p2x = -g.rightThumbstick.yAxis.value;
+    float p2y =  g.rightThumbstick.xAxis.value;
 
     int32_t st1[4], st2[4];
     stick_deadzone_stick_f(p1x, p1y, stick_deadzone_for(0, STICK_DEADZONE_GC_DEFAULT), &st1[0], &st1[1]);
@@ -1173,6 +1183,15 @@ static void read_pad(GCController *c) {
             stick_deadzone_stick_f(g_jc_pair_stick[0][0], g_jc_pair_stick[0][1], stick_deadzone_for(0, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
             stick_deadzone_stick_f(g_jc_pair_stick[1][0], g_jc_pair_stick[1][1], stick_deadzone_for(1, STICK_DEADZONE_GC_DEFAULT), &st[2], &st[3]);
             dm_pad_set_player(0, g_jc_pair_btns[0] | g_jc_pair_btns[1], st[0], st[1], st[2], st[3]);
+            return;
+        }
+        if (atomic_load(&g_jc_split_mode) && sw_joycon_pair_state() == 1) {
+            int p = [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
+            int32_t st[4] = {0};
+            stick_deadzone_stick_f(stick.xAxis.value, stick.yAxis.value, stick_deadzone_for(p, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
+            dm_pad_players(pad_slot_mask(&g_slots) | 0x3u);
+            dm_pad_set_player(p, pad_live_buttons(input), st[0], st[1], 0, 0);
+            dm_haptics_apple_controller(p, c);
             return;
         }
         pad_report(c, pad_live_buttons(input), stick.xAxis.value, stick.yAxis.value, 0, 0);
@@ -1205,6 +1224,11 @@ static BOOL pad_listen(GCController *c) {
             (void)b; (void)v;
             if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) front_screenshot_take(); });
         };
+        GCControllerButtonInput *home = c.physicalInputProfile.buttons[GCInputButtonHome];
+        if (home && !home.pressedChangedHandler) home.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
+            (void)b; (void)v;
+            if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) front_ios_return_to_menu(); });
+        };
         if (g.valueChangedHandler) return NO;
         g.valueChangedHandler = ^(GCExtendedGamepad *profile, GCControllerElement *el) {
             (void)el;
@@ -1227,6 +1251,7 @@ static void pad_unlisten(GCController *c) {
     if (c.extendedGamepad) {
         c.extendedGamepad.valueChangedHandler = nil;
         c.physicalInputProfile.buttons[GCInputButtonShare].pressedChangedHandler = nil;
+        c.physicalInputProfile.buttons[GCInputButtonHome].pressedChangedHandler = nil;
     } else pad_live_input(c).elementValueDidChangeHandler = nil;
 }
 static const char *pad_name(GCController *c) { return c.vendorName.UTF8String ?: "?"; }

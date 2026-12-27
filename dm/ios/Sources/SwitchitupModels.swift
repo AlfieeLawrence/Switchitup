@@ -80,6 +80,84 @@ final class SwitchLibraryStore: ObservableObject {
     static var docsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
     }
+    static var updatesRootURL: URL {
+        let u = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Updates", isDirectory: true)
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }
+
+    static var defaultSavesRootURL: URL {
+        let u = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Saves", isDirectory: true)
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }
+
+    static var activeSavesRootURL: URL {
+        if let custom = UserDefaults.standard.string(forKey: "sw.saves.root"), !custom.isEmpty {
+            let u = URL(fileURLWithPath: custom, isDirectory: true)
+            if FileManager.default.fileExists(atPath: u.path) { return u }
+        }
+        return defaultSavesRootURL
+    }
+
+    func recordGamePlayed(_ titleID: String) {
+        var map = (UserDefaults.standard.dictionary(forKey: "sw.lastPlayed") as? [String: Double]) ?? [:]
+        map[titleID] = Date().timeIntervalSince1970
+        UserDefaults.standard.set(map, forKey: "sw.lastPlayed")
+        sortByRecentlyPlayed()
+    }
+
+    private func sortByRecentlyPlayed() {
+        let map = (UserDefaults.standard.dictionary(forKey: "sw.lastPlayed") as? [String: Double]) ?? [:]
+        games.sort { a, b in
+            let ta = map[a.titleID] ?? 0
+            let tb = map[b.titleID] ?? 0
+            if ta != tb { return ta > tb }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+    }
+
+    /// Safe verified move: copies all files recursively, verifies every file's byte count matches,
+    /// then updates the active path and removes the source only after 100% verification.
+    func safeMoveDirectory(from src: URL, to dst: URL) throws -> Int {
+        let fm = FileManager.default
+        guard src.standardizedFileURL != dst.standardizedFileURL else { return 0 }
+        try fm.createDirectory(at: dst, withIntermediateDirectories: true)
+        guard let enumerator = fm.enumerator(at: src, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]) else {
+            return 0
+        }
+        var copiedPairs: [(URL, URL, Int64)] = []
+        for case let item as URL in enumerator {
+            let rel = item.path.replacingOccurrences(of: src.path + "/", with: "")
+            let target = dst.appendingPathComponent(rel)
+            let vals = try item.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+            if vals.isDirectory == true {
+                try fm.createDirectory(at: target, withIntermediateDirectories: true)
+            } else {
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
+                try fm.copyItem(at: item, to: target)
+                let srcSize = Int64(vals.fileSize ?? 0)
+                copiedPairs.append((item, target, srcSize))
+            }
+        }
+        // Step 2: Verify every single copied file exists and matches exact byte size
+        for (_, target, expectedSize) in copiedPairs {
+            let attrs = try fm.attributesOfItem(atPath: target.path)
+            let actualSize = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+            if actualSize != expectedSize {
+                throw NSError(domain: "SwitchitupStorage", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Verification failed for \(target.lastPathComponent); original files left untouched."
+                ])
+            }
+        }
+        // Step 3: Remove originals only after 100% verification succeeded
+        for (orig, _, _) in copiedPairs {
+            try? fm.removeItem(at: orig)
+        }
+        return copiedPairs.count
+    }
+
     static var gamesRootURL: URL {
         docsURL.appendingPathComponent("Games", isDirectory: true)
     }

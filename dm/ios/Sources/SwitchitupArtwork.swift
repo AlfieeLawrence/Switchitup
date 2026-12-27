@@ -1,22 +1,30 @@
 // SwitchitupArtwork.swift: Original vector artwork for Switchitup UI (dock icons,
 // Joy-Con L/R, Xbox, PlayStation DualSense, and fallback game tile art — zero Nintendo assets).
 import SwiftUI
+import UIKit
 
 enum SwitchTheme {
-    static let bg = Color(red: 0.949, green: 0.957, blue: 0.973)
-    static let surface = Color.white
-    static let surfaceAlt = Color(red: 0.910, green: 0.925, blue: 0.953)
-    static let border = Color(red: 0.839, green: 0.863, blue: 0.902)
-    static let ink = Color(red: 0.094, green: 0.110, blue: 0.141)
-    static let muted = Color(red: 0.424, green: 0.455, blue: 0.510)
-    static let cyan = Color(red: 0.055, green: 0.647, blue: 0.914)
-    static let cyanDeep = Color(red: 0.008, green: 0.518, blue: 0.780)
-    static let coral = Color(red: 0.937, green: 0.267, blue: 0.267)
-    static let mint = Color(red: 0.063, green: 0.725, blue: 0.506)
-    static let amber = Color(red: 0.961, green: 0.620, blue: 0.043)
-    static let purple = Color(red: 0.545, green: 0.361, blue: 0.965)
-    static let xboxGreen = Color(red: 0.086, green: 0.639, blue: 0.290)
-    static let psBlue = Color(red: 0.145, green: 0.388, blue: 0.922)
+    private static func dyn(_ l: (CGFloat, CGFloat, CGFloat), _ d: (CGFloat, CGFloat, CGFloat)) -> Color {
+        Color(UIColor { t in
+            t.userInterfaceStyle == .dark
+                ? UIColor(red: d.0, green: d.1, blue: d.2, alpha: 1)
+                : UIColor(red: l.0, green: l.1, blue: l.2, alpha: 1)
+        })
+    }
+    static let bg         = dyn((0.949, 0.957, 0.973), (0.110, 0.118, 0.133))
+    static let surface    = dyn((1.000, 1.000, 1.000), (0.165, 0.176, 0.200))
+    static let surfaceAlt = dyn((0.910, 0.925, 0.953), (0.215, 0.231, 0.263))
+    static let border     = dyn((0.839, 0.863, 0.902), (0.275, 0.294, 0.333))
+    static let ink        = dyn((0.094, 0.110, 0.141), (0.953, 0.961, 0.976))
+    static let muted      = dyn((0.424, 0.455, 0.510), (0.620, 0.655, 0.718))
+    static let cyan       = Color(red: 0.055, green: 0.647, blue: 0.914)
+    static let cyanDeep   = dyn((0.008, 0.518, 0.780), (0.220, 0.765, 0.980))
+    static let coral      = Color(red: 0.937, green: 0.267, blue: 0.267)
+    static let mint       = Color(red: 0.063, green: 0.725, blue: 0.506)
+    static let amber      = Color(red: 0.961, green: 0.620, blue: 0.043)
+    static let purple     = Color(red: 0.545, green: 0.361, blue: 0.965)
+    static let xboxGreen  = Color(red: 0.086, green: 0.639, blue: 0.290)
+    static let psBlue     = Color(red: 0.145, green: 0.388, blue: 0.922)
 }
 
 /// Crisp vector controller drawings for Joy-Con (L/R), Joy-Con Pair, Xbox, and PlayStation DualSense.
