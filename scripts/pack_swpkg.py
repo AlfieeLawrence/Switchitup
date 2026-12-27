@@ -215,13 +215,13 @@ def build_game_dylib(patched_dir: Path, modules: list[str], out_dylib: Path, tit
         else:
             import hostcfg
             env = os.environ
-            sdk = str(hostcfg.sdk(env))
-            usr = hostcfg.toolchain(env)
-            lld = hostcfg.lld(env)
+            sdk = str(hostcfg.sdk_path("iphoneos", env))
+            usr = hostcfg.swift_usr(env)
+            lld = hostcfg.root(env) / "darwin/bin/ld64.lld"
             clang = [str(usr / "bin/clang")]
             link_extra = [f"--ld-path={lld}", "-fuse-ld=lld", "-resource-dir", str(hostcfg.device_runtime(env))]
-            rcodesign = hostcfg.rcodesign(env)
-            sign_cmd = [str(rcodesign), "sign", str(out_dylib)]
+            rcodesign = shutil.which("rcodesign") or str(Path.home() / ".cargo/bin/rcodesign")
+            sign_cmd = [rcodesign, "sign", str(out_dylib)] if Path(rcodesign).is_file() else []
 
         target = "arm64-apple-ios26.0"
         embed_o = td_path / "embed.o"
@@ -234,7 +234,8 @@ def build_game_dylib(patched_dir: Path, modules: list[str], out_dylib: Path, tit
             "-Wl,-headerpad,0x1000", *segprot_flags,
             str(embed_o), str(anchor_o), "-o", str(out_dylib),
         ], check=True)
-        subprocess.run(sign_cmd, check=True)
+        if sign_cmd:
+            subprocess.run(sign_cmd, check=True)
 
 
 def copy_dm_tables(patched_dir: Path, extract_dir: Path | None, profile_dir: Path | None,

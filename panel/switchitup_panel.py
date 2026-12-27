@@ -92,6 +92,8 @@ def detect_devices() -> dict:
     pmd3, _ = find_pymobiledevice3()
     if pmd3:
         rc, out, _ = run_cmd([pmd3, "usbmux", "list", "--no-color"], timeout=8)
+        if rc != 0 or not out.startswith("["):
+            rc, out, _ = run_cmd([pmd3, "usbmux", "list"], timeout=8)
         if rc == 0 and out.startswith("["):
             try:
                 for item in json.loads(out):
@@ -151,7 +153,7 @@ async def main():
         low = f"{bid} {name}".lower()
         if any(k in low for k in ("flekdeck", "livecontainer", "sidestore")):
             try:
-                ha = HouseArrestService(lockdown=ld, bundle_id=bid, documents_only=True)
+                ha = await maybe(HouseArrestService.create(lockdown=ld, bundle_id=bid, documents_only=True))
                 if hasattr(ha, "connect"):
                     await maybe(ha.connect())
                 base = "Documents/Data/Application"
@@ -443,7 +445,7 @@ async def main():
     remote_root = sys.argv[3].rstrip("/")
     udid = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else None
     ld = await maybe(create_using_usbmux(serial=udid))
-    ha = HouseArrestService(lockdown=ld, bundle_id=host_bundle, documents_only=True)
+    ha = await maybe(HouseArrestService.create(lockdown=ld, bundle_id=host_bundle, documents_only=True))
     if hasattr(ha, "connect"):
         await maybe(ha.connect())
     await ensure_dir(ha, remote_root)
