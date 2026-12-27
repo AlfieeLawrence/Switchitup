@@ -20,15 +20,21 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-26
+    runs-on: xcode-27
     steps:
       - name: Checkout Switchitup
         uses: actions/checkout@v4
 
-      - name: Check Xcode & install xcodegen
+      - name: Select Xcode 27 & install xcodegen
         run: |
+          XCODE_APP=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE_APP" ]; then
+            echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          fi
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos || true
+          xcodebuild -downloadComponent MetalToolchain || true
           brew install xcodegen
 
       - name: Determine release version and tag
