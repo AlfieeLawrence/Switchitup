@@ -50,6 +50,18 @@ struct SwitchitupRootView: View {
     @State private var launchError: String?
     @State private var userPickerPkg: SwitchGamePackage?
     @State private var controllersScrollIdx: Int = 0
+    @State private var editingPadStyle: SwitchPadStyle? = nil
+    @State private var editingPadName: String = ""
+    @State private var kbdTitle: String = ""
+    @State private var kbdSubtitle: String = ""
+    @State private var kbdPlaceholder: String = ""
+    @State private var kbdInitial: String = ""
+    @State private var kbdOnDone: ((String) -> Void)? = nil
+    @State private var showMenuKeyboard: Bool = false
+
+    private var hasModalOverlay: Bool {
+        showPowerMenu || userPickerPkg != nil || editingPadStyle != nil || showMenuKeyboard
+    }
 
     private var activeSuspendedTitleID: String? {
         guard sw_game_is_suspended() else { return nil }
@@ -100,7 +112,32 @@ struct SwitchitupRootView: View {
                     onCancel: { showPowerMenu = false },
                     onShutdown: {
                         showPowerMenu = false
-                        front_ios_quit()
+                        sw_shutdown_app()
+                    }
+                )
+                .transition(.opacity)
+            }
+            if let style = editingPadStyle {
+                SwitchControllerConfigOverlay(
+                    style: style,
+                    controllerName: editingPadName,
+                    pad: pad,
+                    onClose: { editingPadStyle = nil }
+                )
+                .transition(.opacity)
+            }
+            if showMenuKeyboard {
+                SwitchOnScreenKeyboardOverlay(
+                    title: kbdTitle,
+                    subtitle: kbdSubtitle,
+                    placeholder: kbdPlaceholder,
+                    initialText: kbdInitial,
+                    maxChars: 128,
+                    pad: pad,
+                    onCancel: { showMenuKeyboard = false },
+                    onDone: { val in
+                        showMenuKeyboard = false
+                        kbdOnDone?(val)
                     }
                 )
                 .transition(.opacity)
@@ -109,11 +146,15 @@ struct SwitchitupRootView: View {
         .preferredColorScheme(themeMode == "dark" ? .dark : (themeMode == "light" ? .light : nil))
         .foregroundStyle(SwitchTheme.ink)
         .onAppear {
+            SwitchTheme.applyWindowTheme(themeMode)
             library.reload()
             amiibo.reload()
             controllers.startObserving()
             pad.start()
             refreshMemoryOnce()
+        }
+        .onChange(of: themeMode) { _, newTheme in
+            SwitchTheme.applyWindowTheme(newTheme)
         }
         .onDisappear {
             // Zero-overhead guarantee: detach every observer & release cached icons when gameplay runs
@@ -556,6 +597,16 @@ struct SwitchitupRootView: View {
             onPickPackage: { pickingPackageFolder = true },
             onChooseSavesFolder: { pickingSavesFolder = true },
             onMoveSavesFolder: { pickingMoveSavesFolder = true },
+            onOpenControllers: { screen = .controllers },
+            onOpenKeyboard: { title, sub, placeholder, initial, done in
+                kbdTitle = title
+                kbdSubtitle = sub
+                kbdPlaceholder = placeholder
+                kbdInitial = initial
+                kbdOnDone = done
+                showMenuKeyboard = true
+            },
+            isOverlayActive: hasModalOverlay,
             storageBanner: storageBanner
         )
     }
@@ -702,8 +753,8 @@ struct SwitchitupRootView: View {
                     }
                     Spacer()
                     if controllers.pairState != 0 {
-                        Button { controllers.toggleSplit(); pad.stop(); pad.start() } label: {
-                            Text(controllers.isSplit ? "Rejoin as 1 Pair" : "Split into 2 Sideways")
+                        Button { controllers.toggleSplit(); pad.reattachAll() } label: {
+                            Text(controllers.isSplit ? "Rejoin as 1 Pair (X)" : "Split into 2 Sideways (X)")
                                 .font(.system(.callout, design: .rounded).weight(.bold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 22).padding(.vertical, 14)
@@ -716,32 +767,55 @@ struct SwitchitupRootView: View {
                 .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 22))
                 .overlay(RoundedRectangle(cornerRadius: 22).stroke(SwitchTheme.cyan, lineWidth: 2))
 
+                Text("Select any controller (A or tap) to remap buttons & invert sticks individually. Split Joy-Cons are configured separately.")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(SwitchTheme.muted)
+
                 // 4-Slot Grid with Joy-Con, Xbox & PlayStation Illustrations
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 18)], spacing: 18) {
-                    ForEach(controllers.slots) { slot in
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 6) {
-                                ForEach(0..<4, id: \.self) { dot in
-                                    Circle()
-                                        .fill(slot.connected && dot < slot.playerNumber ? SwitchTheme.mint : SwitchTheme.surfaceAlt)
-                                        .frame(width: 8, height: 8)
-                                }
-                                Text("Player \(slot.playerNumber)")
-                                    .font(.headline.weight(.bold))
-                                    .padding(.leading, 6)
+                    ForEach(Array(controllers.slots.enumerated()), id: \.element.id) { idx, slot in
+                        let isFocused = (controllersScrollIdx == idx)
+                        Button {
+                            controllersScrollIdx = idx
+                            if slot.connected {
+                                editingPadStyle = slot.style
+                                editingPadName = "Player \(slot.playerNumber) — \(slot.name)"
                             }
-                            SwitchControllerArt(style: slot.style)
-                            Text(slot.name).font(.subheadline.weight(.bold)).lineLimit(1)
-                            Text(slot.connected ? "Connected • Bluetooth" : "Not Connected")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(slot.connected ? SwitchTheme.cyanDeep : SwitchTheme.muted)
-                            Text(slot.batteryPct.map { "Battery \($0)% • \(slot.detail)" } ?? slot.detail)
-                                .font(.caption).foregroundStyle(SwitchTheme.muted).lineLimit(2)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 6) {
+                                    ForEach(0..<4, id: \.self) { dot in
+                                        Circle()
+                                            .fill(slot.connected && dot < slot.playerNumber ? SwitchTheme.mint : SwitchTheme.surfaceAlt)
+                                            .frame(width: 8, height: 8)
+                                    }
+                                    Text("Player \(slot.playerNumber)")
+                                        .font(.headline.weight(.bold))
+                                        .padding(.leading, 6)
+                                    Spacer()
+                                    if slot.connected {
+                                        Image(systemName: "slider.horizontal.3")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(SwitchTheme.cyanDeep)
+                                    }
+                                }
+                                SwitchControllerArt(style: slot.style)
+                                Text(slot.name).font(.subheadline.weight(.bold)).lineLimit(1)
+                                Text(slot.connected ? "Connected • Press A to Remap / Invert" : "Not Connected")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(slot.connected ? SwitchTheme.cyanDeep : SwitchTheme.muted)
+                                Text(slot.batteryPct.map { "Battery \($0)% • \(slot.detail)" } ?? slot.detail)
+                                    .font(.caption).foregroundStyle(SwitchTheme.muted).lineLimit(2)
+                            }
+                            .padding(18)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(isFocused ? SwitchTheme.cyan.opacity(0.08) : SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 20))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 20)
+                                    .stroke(isFocused ? SwitchTheme.cyan : (slot.connected ? SwitchTheme.cyan.opacity(0.45) : SwitchTheme.border), lineWidth: isFocused ? 3 : 1)
+                            )
                         }
-                        .padding(18)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 20))
-                        .overlay(RoundedRectangle(cornerRadius: 20).stroke(slot.connected ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: slot.connected ? 2 : 1))
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -774,7 +848,7 @@ struct SwitchitupRootView: View {
     private func footerHint(_ btn: String, _ label: String) -> some View {
         HStack(spacing: 6) {
             Circle().fill(SwitchTheme.ink).frame(width: 22, height: 22)
-                .overlay(Text(btn).font(.caption2.weight(.bold)).foregroundStyle(.white))
+                .overlay(Text(btn).font(.caption2.weight(.bold)).foregroundStyle(SwitchTheme.bg))
             Text(label).font(.footnote.weight(.semibold))
         }
     }
@@ -788,10 +862,13 @@ struct SwitchitupRootView: View {
         }
         if case .home = cmd {
             userPickerPkg = nil
+            editingPadStyle = nil
+            showMenuKeyboard = false
+            showPowerMenu = false
             screen = .home
             return
         }
-        if userPickerPkg != nil || showPowerMenu { return }
+        if hasModalOverlay { return }
         switch screen {
         case .home:
             let totalTiles = library.games.count + 1
@@ -832,13 +909,23 @@ struct SwitchitupRootView: View {
         case .controllers:
             switch cmd {
             case .back: screen = .home
-            case .up: controllersScrollIdx = max(0, controllersScrollIdx - 1)
-            case .down: controllersScrollIdx = min(3, controllersScrollIdx + 1)
-            case .secondaryX, .confirm:
+            case .up, .left: controllersScrollIdx = max(0, controllersScrollIdx - 1)
+            case .down, .right: controllersScrollIdx = min(max(0, controllers.slots.count - 1), controllersScrollIdx + 1)
+            case .secondaryX:
                 if controllers.pairState != 0 {
                     controllers.toggleSplit()
-                    pad.stop()
-                    pad.start()
+                    pad.reattachAll()
+                }
+            case .confirm:
+                if controllersScrollIdx < controllers.slots.count {
+                    let slot = controllers.slots[controllersScrollIdx]
+                    if slot.connected {
+                        editingPadStyle = slot.style
+                        editingPadName = "Player \(slot.playerNumber) — \(slot.name)"
+                    } else if controllers.pairState != 0 {
+                        controllers.toggleSplit()
+                        pad.reattachAll()
+                    }
                 }
             default: break
             }
@@ -866,12 +953,34 @@ private struct SwitchSettingsPane: View {
     let onPickPackage: () -> Void
     let onChooseSavesFolder: () -> Void
     let onMoveSavesFolder: () -> Void
+    let onOpenControllers: () -> Void
+    let onOpenKeyboard: (_ title: String, _ subtitle: String, _ placeholder: String, _ initial: String, _ onDone: @escaping (String) -> Void) -> Void
+    let isOverlayActive: Bool
     let storageBanner: String?
 
     @State private var prefs: SwitchGamePrefs = SwitchGamePrefs()
 
+    private static let deadzoneOptions: [(String, String)] = [
+        ("default", "Default"), ("0", "Off"), ("5", "5%"), ("10", "10%"), ("15", "15%"),
+        ("20", "20%"), ("25", "25%"), ("30", "30%"), ("40", "40%"), ("50", "50%")
+    ]
+    private static let shaderLimitOptions: [(String, String)] = [
+        ("0", "No limit"), ("3000", "3,000"), ("6000", "6,000"),
+        ("12000", "12,000"), ("20000", "20,000"), ("30000", "30,000")
+    ]
+    private static let languageOptions: [(String, String)] = [
+        ("en-US", "English (US)"), ("en-GB", "English (UK)"), ("ja", "Japanese"),
+        ("fr", "French"), ("de", "German"), ("es", "Spanish"), ("it", "Italian"),
+        ("nl", "Dutch"), ("pt", "Portuguese"), ("ru", "Russian"), ("ko", "Korean"),
+        ("zh-Hans", "Chinese (Simplified)"), ("zh-Hant", "Chinese (Traditional)")
+    ]
+
     private var selectedGameName: String {
         games.first(where: { $0.titleID == selectedTitleID })?.name ?? "Global Defaults"
+    }
+
+    private var allScopeIDs: [String] {
+        ["global"] + games.map { $0.titleID }
     }
 
     private var maxSafeRamGB: Double {
@@ -893,116 +1002,153 @@ private struct SwitchSettingsPane: View {
                 Text("Settings").font(.system(.title, design: .rounded).weight(.bold)).padding(.leading, 8)
                 Spacer()
                 Button("Reset to Tested Defaults") {
-                    prefs = SwitchGamePrefs()
-                    prefs.save(for: selectedTitleID)
+                    resetToDefaults()
                 }
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(SwitchTheme.coral)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(SwitchTheme.surface, in: Capsule())
+                .overlay(Capsule().stroke(SwitchTheme.border, lineWidth: 1))
             }
-            .padding(.horizontal, 32)
+            .padding(.horizontal, 32).padding(.top, 6)
 
-            HStack(alignment: .top, spacing: 20) {
-                // Left sidebar: Per-Game Profile Picker + Categories
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("GAME PROFILE").font(.caption2.weight(.bold)).foregroundStyle(SwitchTheme.muted).padding(.horizontal, 8)
-                    Menu {
-                        ForEach(games) { g in
-                            Button(g.name) { switchScope(to: g.titleID) }
-                        }
-                        Button("Global Defaults") { switchScope(to: "GLOBAL") }
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(selectedGameName).font(.subheadline.weight(.bold)).foregroundStyle(SwitchTheme.cyanDeep).lineLimit(1)
-                                Text("Tap to switch game").font(.caption2).foregroundStyle(SwitchTheme.muted)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(SwitchTheme.cyanDeep)
-                        }
-                        .padding(12)
-                        .background(SwitchTheme.cyan.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(SwitchTheme.cyan, lineWidth: 1.5))
+            // Per-Game Scope Bar (L1 / R1 cycles game scope with controller)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    Text("Game Scope (L/R):").font(.caption.weight(.bold)).foregroundStyle(SwitchTheme.muted)
+                    Button { switchScope(to: "global") } label: {
+                        Text("Global Defaults")
+                            .font(.footnote.weight(.bold))
+                            .foregroundStyle(selectedTitleID == "global" ? .white : SwitchTheme.ink)
+                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .background(selectedTitleID == "global" ? SwitchTheme.cyan : SwitchTheme.surface, in: Capsule())
+                            .overlay(Capsule().stroke(SwitchTheme.border, lineWidth: selectedTitleID == "global" ? 0 : 1))
                     }
+                    .buttonStyle(.plain)
 
-                    Divider().padding(.vertical, 4)
+                    ForEach(games) { g in
+                        Button { switchScope(to: g.titleID) } label: {
+                            Text(g.name)
+                                .font(.footnote.weight(.bold))
+                                .foregroundStyle(selectedTitleID == g.titleID ? .white : SwitchTheme.ink)
+                                .padding(.horizontal, 14).padding(.vertical, 7)
+                                .background(selectedTitleID == g.titleID ? SwitchTheme.cyan : SwitchTheme.surface, in: Capsule())
+                                .overlay(Capsule().stroke(SwitchTheme.border, lineWidth: selectedTitleID == g.titleID ? 0 : 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 32)
+            }
 
+            // Split-Pane: Categories Left + Controls Right
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 6) {
                     ForEach(SwitchSettingsCategory.allCases) { cat in
-                        let active = (selectedCategory == cat)
-                        Button { selectedCategory = cat } label: {
-                            Text(cat.rawValue)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(active ? .white : SwitchTheme.ink)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 14).padding(.vertical, 11)
-                                .background(active ? SwitchTheme.cyan : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+                        Button {
+                            selectedCategory = cat
+                            focusedRow = 0
+                            scrollAnchorID = "srow_0"
+                        } label: {
+                            HStack {
+                                RoundedRectangle(cornerRadius: 2)
+                                    .fill(selectedCategory == cat ? SwitchTheme.cyan : Color.clear)
+                                    .frame(width: 4, height: 22)
+                                Text(cat.rawValue)
+                                    .font(.system(.subheadline, design: .rounded).weight(selectedCategory == cat ? .bold : .medium))
+                                    .foregroundStyle(selectedCategory == cat ? SwitchTheme.cyanDeep : SwitchTheme.ink)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 11)
+                            .background(selectedCategory == cat ? SwitchTheme.cyan.opacity(focusInDetail ? 0.08 : 0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
                         }
                         .buttonStyle(.plain)
                     }
                     Spacer()
                 }
-                .padding(14)
                 .frame(width: 260)
+                .padding(12)
                 .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 22))
-                .overlay(RoundedRectangle(cornerRadius: 22).stroke(SwitchTheme.border, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 22).stroke(focusInDetail ? SwitchTheme.border : SwitchTheme.cyan, lineWidth: focusInDetail ? 1 : 2))
 
-                // Right settings detail pane (fully controller-navigable with auto-scroll)
                 ScrollViewReader { scrollProxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        Text(selectedCategory.rawValue)
-                            .font(.system(.title2, design: .rounded).weight(.bold))
-                        Text("Per-game settings for \(selectedGameName)")
-                            .font(.footnote).foregroundStyle(SwitchTheme.muted)
-                        Divider()
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text(selectedCategory.rawValue)
+                                .font(.system(.title2, design: .rounded).weight(.bold))
+                            Text("Per-game settings for \(selectedGameName)  •  Use Up/Down, Left/Right, and A")
+                                .font(.footnote).foregroundStyle(SwitchTheme.muted)
+                            Divider()
 
-                        switch selectedCategory {
-                        case .performance: performanceSection
-                        case .display: displaySection
-                        case .memory: memorySection
-                        case .localPlay: localPlaySection
-                        case .controls: controlsSection
-                        case .advanced: advancedSection
+                            switch selectedCategory {
+                            case .performance: performanceSection
+                            case .display: displaySection
+                            case .memory: memorySection
+                            case .localPlay: localPlaySection
+                            case .controls: controlsSection
+                            case .advanced: advancedSection
+                            }
                         }
+                        .padding(24)
                     }
-                    .padding(24)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 22))
-                .overlay(RoundedRectangle(cornerRadius: 22).stroke(focusInDetail ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focusInDetail ? 2 : 1))
-                .onChange(of: scrollAnchorID) { _, newID in
-                    withAnimation(.easeOut(duration: 0.16)) { scrollProxy.scrollTo(newID, anchor: .center) }
-                }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 22))
+                    .overlay(RoundedRectangle(cornerRadius: 22).stroke(focusInDetail ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focusInDetail ? 2 : 1))
+                    .onChange(of: scrollAnchorID) { _, newID in
+                        withAnimation(.easeOut(duration: 0.15)) { scrollProxy.scrollTo(newID, anchor: .center) }
+                    }
                 }
             }
             .padding(.horizontal, 32).padding(.bottom, 12)
         }
         .onAppear { prefs = SwitchGamePrefs.load(for: selectedTitleID) }
         .onChange(of: prefs) { _, newVal in newVal.save(for: selectedTitleID) }
-        .onReceive(pad.commands) { cmd in handleSettingsPad(cmd) }
+        .onReceive(pad.commands) { cmd in
+            guard !isOverlayActive else { return }
+            handleSettingsPad(cmd)
+        }
+    }
+
+    private func resetToDefaults() {
+        prefs = SwitchGamePrefs.testedDefaults()
+        prefs.save(for: selectedTitleID)
     }
 
     private var rowCountForCategory: Int {
         switch selectedCategory {
-        case .performance: return 5
-        case .display: return 3
+        case .performance: return 13
+        case .display: return 13
         case .memory: return 2
         case .localPlay: return 2
-        case .controls: return 3
-        case .advanced: return 2
+        case .controls: return 12
+        case .advanced: return 4
         }
     }
 
     private func handleSettingsPad(_ cmd: SwitchPadCommand) {
+        if case .prevTab = cmd {
+            let scopes = allScopeIDs
+            let idx = scopes.firstIndex(of: selectedTitleID) ?? 0
+            switchScope(to: scopes[(idx - 1 + scopes.count) % scopes.count])
+            return
+        }
+        if case .nextTab = cmd {
+            let scopes = allScopeIDs
+            let idx = scopes.firstIndex(of: selectedTitleID) ?? 0
+            switchScope(to: scopes[(idx + 1) % scopes.count])
+            return
+        }
+
         let cats = SwitchSettingsCategory.allCases
-        let curIdx = cats.firstIndex(of: selectedCategory) ?? 0
+        let catIdx = cats.firstIndex(of: selectedCategory) ?? 0
         if !focusInDetail {
             switch cmd {
             case .up:
-                selectedCategory = cats[(curIdx - 1 + cats.count) % cats.count]
+                selectedCategory = cats[(catIdx - 1 + cats.count) % cats.count]
                 focusedRow = 0
                 scrollAnchorID = "srow_0"
             case .down:
-                selectedCategory = cats[(curIdx + 1) % cats.count]
+                selectedCategory = cats[(catIdx + 1) % cats.count]
                 focusedRow = 0
                 scrollAnchorID = "srow_0"
             case .right, .confirm:
@@ -1025,9 +1171,9 @@ private struct SwitchSettingsPane: View {
             case .back:
                 focusInDetail = false
             case .left:
-                if !nudgeFocusedSlider(-1) { focusInDetail = false }
+                if !nudgeFocusedControl(-1) { focusInDetail = false }
             case .right:
-                _ = nudgeFocusedSlider(1)
+                _ = nudgeFocusedControl(1)
             case .confirm:
                 activateFocusedSetting()
             default: break
@@ -1035,56 +1181,151 @@ private struct SwitchSettingsPane: View {
         }
     }
 
-    private func nudgeFocusedSlider(_ delta: Int) -> Bool {
-        if selectedCategory == .display && focusedRow == 2 {
-            prefs.renderScale = min(1.0, max(0.5, prefs.renderScale + Double(delta) * 0.05))
-            return true
+    private func cycleValue(_ current: String, in opts: [String], delta: Int) -> String {
+        let i = opts.firstIndex(of: current) ?? 0
+        return opts[(i + delta + opts.count) % opts.count]
+    }
+
+    private func nudgeFocusedControl(_ delta: Int) -> Bool {
+        switch selectedCategory {
+        case .performance:
+            switch focusedRow {
+            case 0: prefs.fpsTarget = cycleValue(prefs.fpsTarget, in: ["30", "40", "60"], delta: delta); return true
+            case 9: prefs.startupShaderLimit = cycleValue(prefs.startupShaderLimit, in: Self.shaderLimitOptions.map(\.0), delta: delta); return true
+            default: return false
+            }
+        case .display:
+            switch focusedRow {
+            case 0: themeMode = cycleValue(themeMode, in: ["light", "dark", "system"], delta: delta); return true
+            case 1: prefs.opMode = cycleValue(prefs.opMode, in: ["0", "1"], delta: delta); return true
+            case 2: prefs.dockedRes = cycleValue(prefs.dockedRes, in: ["auto", "720", "1080", "1440", "2160"], delta: delta); return true
+            case 3:
+                let next = max(0.50, min(1.00, ((prefs.renderScale * 20).rounded() + Double(delta)) / 20.0))
+                prefs.renderScale = next
+                return true
+            case 4: prefs.presentUpscale = cycleValue(prefs.presentUpscale, in: ["off", "metalfx"], delta: delta); return true
+            case 5: prefs.gameUpscaler = cycleValue(prefs.gameUpscaler, in: ["game", "metalfx"], delta: delta); return true
+            case 6: prefs.hdrMode = cycleValue(prefs.hdrMode, in: ["0", "1", "2"], delta: delta); return true
+            case 7: prefs.rotation = cycleValue(prefs.rotation, in: ["auto", "landscape", "portrait"], delta: delta); return true
+            case 9:
+                prefs.viewportScale = max(0.60, min(1.00, ((prefs.viewportScale * 20).rounded() + Double(delta)) / 20.0))
+                return true
+            case 10:
+                prefs.viewportX = max(-1.00, min(1.00, ((prefs.viewportX * 4).rounded() + Double(delta)) / 4.0))
+                return true
+            case 11:
+                prefs.viewportY = max(-1.00, min(1.00, ((prefs.viewportY * 4).rounded() + Double(delta)) / 4.0))
+                return true
+            case 12:
+                prefs.gameLanguage = cycleValue(prefs.gameLanguage, in: Self.languageOptions.map(\.0), delta: delta)
+                return true
+            default: return false
+            }
+        case .memory:
+            if focusedRow == 1 {
+                let cur = prefs.ramLimitMB == 0 ? 6144 : prefs.ramLimitMB
+                let next = cur + delta * 512
+                prefs.ramLimitMB = next < 2048 ? 0 : min(Int(maxSafeRamGB * 1024), next)
+                return true
+            }
+            return false
+        case .controls:
+            switch focusedRow {
+            case 2:
+                prefs.rumbleGain = max(0.0, min(16.0, ((prefs.rumbleGain * 2).rounded() + Double(delta)) / 2.0))
+                return true
+            case 3:
+                prefs.rumbleMin = max(0.0, min(0.90, ((prefs.rumbleMin * 20).rounded() + Double(delta)) / 20.0))
+                return true
+            case 5:
+                prefs.menuButton = cycleValue(prefs.menuButton, in: ["dim", "fade", "off"], delta: delta)
+                return true
+            case 8:
+                prefs.deadzoneL = cycleValue(prefs.deadzoneL, in: Self.deadzoneOptions.map(\.0), delta: delta)
+                return true
+            case 9:
+                prefs.deadzoneR = cycleValue(prefs.deadzoneR, in: Self.deadzoneOptions.map(\.0), delta: delta)
+                return true
+            default: return false
+            }
+        default:
+            return false
         }
-        if selectedCategory == .memory && focusedRow == 1 {
-            let cur = prefs.ramLimitMB == 0 ? 6144 : prefs.ramLimitMB
-            let next = cur + delta * 512
-            prefs.ramLimitMB = next < 4096 ? 0 : min(Int(maxSafeRamGB * 1024), next)
-            return true
-        }
-        return false
     }
 
     private func activateFocusedSetting() {
         switch selectedCategory {
         case .performance:
             switch focusedRow {
-            case 0:
-                let opts = ["30", "40", "60"]
-                let i = opts.firstIndex(of: prefs.fpsTarget) ?? 2
-                prefs.fpsTarget = opts[(i + 1) % opts.count]
-            case 1: prefs.holdFramesWhenLate.toggle()
-            case 2: prefs.thermalCap.toggle()
-            case 3: prefs.dynamicResolution.toggle()
-            case 4: prefs.showFPS.toggle()
+            case 0: prefs.fpsTarget = cycleValue(prefs.fpsTarget, in: ["30", "40", "60"], delta: 1)
+            case 1: prefs.frameGen.toggle()
+            case 2: prefs.holdFramesWhenLate.toggle()
+            case 3: prefs.thermalCap.toggle()
+            case 4: prefs.dynamicResolution.toggle()
+            case 5: prefs.showFPS.toggle()
+            case 6: prefs.frameBuffering.toggle()
+            case 7: prefs.metal4Pipelines.toggle()
+            case 8: prefs.pipelinePrebuild.toggle()
+            case 9: prefs.startupShaderLimit = cycleValue(prefs.startupShaderLimit, in: Self.shaderLimitOptions.map(\.0), delta: 1)
+            case 10: prefs.encodeThread.toggle()
+            case 11: prefs.performanceHUD.toggle()
+            case 12: resetToDefaults()
             default: break
             }
         case .display:
             switch focusedRow {
-            case 0: prefs.opMode = (prefs.opMode == "0") ? "1" : "0"
-            case 1:
-                let opts = ["auto", "720", "1080", "1440", "2160"]
-                let i = opts.firstIndex(of: prefs.dockedRes) ?? 0
-                prefs.dockedRes = opts[(i + 1) % opts.count]
+            case 0: themeMode = cycleValue(themeMode, in: ["light", "dark", "system"], delta: 1)
+            case 1: prefs.opMode = (prefs.opMode == "0") ? "1" : "0"
+            case 2: prefs.dockedRes = cycleValue(prefs.dockedRes, in: ["auto", "720", "1080", "1440", "2160"], delta: 1)
+            case 3: _ = nudgeFocusedControl(1)
+            case 4: prefs.presentUpscale = (prefs.presentUpscale == "off") ? "metalfx" : "off"
+            case 5: prefs.gameUpscaler = (prefs.gameUpscaler == "game") ? "metalfx" : "game"
+            case 6: prefs.hdrMode = cycleValue(prefs.hdrMode, in: ["0", "1", "2"], delta: 1)
+            case 7: prefs.rotation = cycleValue(prefs.rotation, in: ["auto", "landscape", "portrait"], delta: 1)
+            case 8: prefs.customViewport.toggle()
+            case 9, 10, 11: _ = nudgeFocusedControl(1)
+            case 12: prefs.gameLanguage = cycleValue(prefs.gameLanguage, in: Self.languageOptions.map(\.0), delta: 1)
             default: break
             }
         case .memory:
             if focusedRow == 1 { prefs.ramLimitMB = (prefs.ramLimitMB == 0) ? 6144 : 0 }
         case .localPlay:
-            if focusedRow == 0 { prefs.lanPlay.toggle() }
+            switch focusedRow {
+            case 0: prefs.lanPlay.toggle()
+            case 1:
+                onOpenKeyboard(
+                    "Manual Peer IP Addresses",
+                    "Enter comma-separated local IP addresses (e.g. 192.168.1.42).",
+                    "e.g. 192.168.1.42",
+                    prefs.lanPeers
+                ) { newVal in
+                    prefs.lanPeers = newVal
+                }
+            default: break
+            }
         case .controls:
             switch focusedRow {
-            case 0: prefs.rumble.toggle()
-            case 1: prefs.touchHaptics.toggle()
-            case 2: prefs.muteAudio.toggle()
+            case 0: onOpenControllers()
+            case 1: prefs.rumble.toggle()
+            case 2, 3: _ = nudgeFocusedControl(1)
+            case 4: prefs.touchHaptics.toggle()
+            case 5: prefs.menuButton = cycleValue(prefs.menuButton, in: ["dim", "fade", "off"], delta: 1)
+            case 6: prefs.pressToJoin.toggle()
+            case 7: prefs.buttonsByLetter.toggle()
+            case 8: prefs.deadzoneL = cycleValue(prefs.deadzoneL, in: Self.deadzoneOptions.map(\.0), delta: 1)
+            case 9: prefs.deadzoneR = cycleValue(prefs.deadzoneR, in: Self.deadzoneOptions.map(\.0), delta: 1)
+            case 10: prefs.switch2Pads.toggle()
+            case 11: prefs.muteAudio.toggle()
             default: break
             }
         case .advanced:
-            if focusedRow == 0 { onPickPackage() }
+            switch focusedRow {
+            case 0: onChooseSavesFolder()
+            case 1: onMoveSavesFolder()
+            case 2: onPickPackage()
+            case 3: resetToDefaults()
+            default: break
+            }
         }
     }
 
@@ -1093,41 +1334,89 @@ private struct SwitchSettingsPane: View {
         prefs = SwitchGamePrefs.load(for: tid)
     }
 
+    // MARK: - Settings Sections (every interactive row has sequential rowIdx 0..N-1)
+
     private var performanceSection: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            settingRow(title: "Target Frame Rate", subtitle: "40 fps uses 120 Hz ProMotion for smooth pacing without dropping to 30 fps.") {
+        let maxHz = front_screen_max_fps()
+        let fpsSub = maxHz >= 120
+            ? "40 fps uses 120 Hz ProMotion (every 3rd refresh) for smooth pacing without dropping to 30 fps."
+            : "Your display is \(maxHz) Hz; 40 fps is smoothest on 120 Hz ProMotion (games without 40 fps support fall back to 30 fps)."
+        return VStack(alignment: .leading, spacing: 14) {
+            settingRow(title: "Target Frame Rate", rowIdx: 0, subtitle: fpsSub) {
                 Picker("Frame Rate", selection: $prefs.fpsTarget) {
                     Text("30 fps").tag("30")
-                    if front_screen_max_fps() >= 120 || prefs.fpsTarget == "40" {
-                        Text("40 fps").tag("40")
-                    }
+                    Text("40 fps").tag("40")
                     Text("60 fps").tag("60")
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 240)
             }
             Divider()
-            settingRow(title: "Hold Frames When Late", rowIdx: 1, subtitle: "Turn off to prevent iPadOS from downclocking the GPU and locking 60 fps games to 30 fps.") {
+            settingRow(title: "Frame Generation", rowIdx: 1, subtitle: "Shows 60 fps while drawing 30 fps by synthesizing intermediate frames (active when Target Frame Rate is 30 fps).") {
+                Toggle("", isOn: $prefs.frameGen).labelsHidden()
+            }
+            Divider()
+            settingRow(title: "Hold Frames When Late", rowIdx: 2, subtitle: "Turn off to prevent iPadOS from downclocking the GPU and locking 60 fps games to 30 fps.") {
                 Toggle("", isOn: $prefs.holdFramesWhenLate).labelsHidden()
             }
             Divider()
-            settingRow(title: "Thermal Frame Cap", rowIdx: 2, subtitle: "Holds 30 fps while the iPad is hot. Turn off to keep pushing 60 fps.") {
+            settingRow(title: "Thermal Frame Cap", rowIdx: 3, subtitle: "Holds 30 fps while the iPad is hot. Turn off to keep pushing 60 fps.") {
                 Toggle("", isOn: $prefs.thermalCap).labelsHidden()
             }
             Divider()
-            settingRow(title: "Dynamic Resolution", rowIdx: 3, subtitle: "Lets the game gently scale resolution under heavy scenes to hold your target frame rate.") {
+            settingRow(title: "Dynamic Resolution", rowIdx: 4, subtitle: "Lets the game lower its resolution under heavy scenes to hold your target frame rate.") {
                 Toggle("", isOn: $prefs.dynamicResolution).labelsHidden()
             }
             Divider()
-            settingRow(title: "Frame-Rate Counter", subtitle: "Shows live frames per second in the corner during gameplay.") {
+            settingRow(title: "Frame-Rate Counter", rowIdx: 5, subtitle: "Shows live frames per second in the corner during gameplay.") {
                 Toggle("", isOn: $prefs.showFPS).labelsHidden()
             }
+            Divider()
+            settingRow(title: "Frame Buffering", rowIdx: 6, subtitle: "Enables swapchain snapshots (up to one frame more display latency).") {
+                Toggle("", isOn: $prefs.frameBuffering).labelsHidden()
+            }
+            Divider()
+            settingRow(title: "Metal 4 Pipelines", rowIdx: 7, subtitle: "Keeps a compiled Metal 4 pipeline archive; uses more memory for smoother play.") {
+                Toggle("", isOn: $prefs.metal4Pipelines).labelsHidden()
+            }
+            Divider()
+            settingRow(title: "Pipeline Prebuild", rowIdx: 8, subtitle: "Prebuilds Metal 4 pipelines on first start to reduce in-game shader stutter.") {
+                Toggle("", isOn: $prefs.pipelinePrebuild).labelsHidden()
+            }
+            Divider()
+            settingRow(title: "Startup Shader Limit", rowIdx: 9, subtitle: "Caps how many shaders prepare before the first frame. Lower values save startup time and memory.") {
+                Picker("Startup Shader Limit", selection: $prefs.startupShaderLimit) {
+                    ForEach(Self.shaderLimitOptions, id: \.0) { opt in
+                        Text(opt.1).tag(opt.0)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+            Divider()
+            settingRow(title: "Encode Thread", rowIdx: 10, subtitle: "Runs GPU command encoding on a dedicated background thread.") {
+                Toggle("", isOn: $prefs.encodeThread).labelsHidden()
+            }
+            Divider()
+            settingRow(title: "Performance HUD", rowIdx: 11, subtitle: "Displays Apple's Metal Performance HUD overlay during gameplay.") {
+                Toggle("", isOn: $prefs.performanceHUD).labelsHidden()
+            }
+            Divider()
+            Button(action: resetToDefaults) {
+                Label("Reset to Tested Defaults", systemImage: "arrow.counterclockwise")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 11)
+                    .background(SwitchTheme.coral, in: Capsule())
+                    .overlay(Capsule().stroke(focusInDetail && focusedRow == 12 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+            }
+            .buttonStyle(.plain)
+            .id("srow_12")
         }
     }
 
     private var displaySection: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            settingRow(title: "Menu Appearance (Theme)", subtitle: "Switch between Basic White (Light), Basic Black (Dark), or iPadOS System appearance.") {
+        VStack(alignment: .leading, spacing: 14) {
+            settingRow(title: "Menu Appearance (Theme)", rowIdx: 0, subtitle: "Switch between Basic White (Light), Basic Black (Dark), or iPadOS System appearance.") {
                 Picker("Theme", selection: $themeMode) {
                     Text("Light").tag("light")
                     Text("Dark").tag("dark")
@@ -1137,7 +1426,7 @@ private struct SwitchSettingsPane: View {
                 .frame(width: 240)
             }
             Divider()
-            settingRow(title: "Console Mode", rowIdx: 0, subtitle: "Handheld runs lighter shaders and resolutions; Docked enables higher TV detail.") {
+            settingRow(title: "Console Mode", rowIdx: 1, subtitle: "Handheld runs lighter shaders and resolutions; Docked enables higher TV detail.") {
                 Picker("Mode", selection: $prefs.opMode) {
                     Text("Handheld").tag("0")
                     Text("Docked").tag("1")
@@ -1146,28 +1435,83 @@ private struct SwitchSettingsPane: View {
                 .frame(width: 220)
             }
             Divider()
-            settingRow(title: "Docked TV Resolution", rowIdx: 1, subtitle: "Automatic caps the built-in iPad screen at 1080p to eliminate 1440p/4K docked stuttering.") {
+            settingRow(title: "Docked TV Resolution", rowIdx: 2, subtitle: "Automatic caps the built-in iPad screen at 1080p to avoid 1440p/4K docked stuttering.") {
                 Picker("TV Resolution", selection: $prefs.dockedRes) {
-                    Text("Auto (1080p)").tag("auto")
+                    Text("Auto").tag("auto")
                     Text("720p").tag("720")
                     Text("1080p").tag("1080")
                     Text("1440p").tag("1440")
                     Text("4K").tag("2160")
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 340)
+                .frame(width: 320)
             }
             Divider()
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Render Scale").font(.headline).id("srow_2")
-                    Spacer()
-                    Text("\(Int(round(prefs.renderScale * 100)))%").font(.headline.monospacedDigit()).foregroundStyle(SwitchTheme.cyanDeep)
+            sliderRow(rowIdx: 3, title: "Render Scale", valueText: "\(Int(round(prefs.renderScale * 100)))%", subtitle: "Lower render scale reduces GPU load and heat while keeping menus sharp.") {
+                Slider(value: $prefs.renderScale, in: 0.50...1.00, step: 0.05).tint(SwitchTheme.cyan)
+            }
+            Divider()
+            settingRow(title: "Upscaling", rowIdx: 4, subtitle: "Choose Standard or MetalFX presentation upscaling (MetalFX uses more GPU time).") {
+                Picker("Upscaling", selection: $prefs.presentUpscale) {
+                    Text("Standard").tag("off")
+                    Text("MetalFX").tag("metalfx")
                 }
-                Slider(value: $prefs.renderScale, in: 0.50...1.00, step: 0.05)
-                    .tint(SwitchTheme.cyan)
-                Text("Lower render scale reduces GPU load and heat while keeping menus sharp.")
-                    .font(.caption).foregroundStyle(SwitchTheme.muted)
+                .pickerStyle(.segmented)
+                .frame(width: 220)
+            }
+            Divider()
+            settingRow(title: "Game's Upscaler", rowIdx: 5, subtitle: "Use the game's built-in upscaler or override with MetalFX.") {
+                Picker("Game's Upscaler", selection: $prefs.gameUpscaler) {
+                    Text("Game's own").tag("game")
+                    Text("MetalFX").tag("metalfx")
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 220)
+            }
+            Divider()
+            settingRow(title: "HDR", rowIdx: 6, subtitle: "Brighter picture on an HDR (EDR) screen. Uses more power.") {
+                Picker("HDR", selection: $prefs.hdrMode) {
+                    Text("Off").tag("0")
+                    Text("BT.2446").tag("1")
+                    Text("Game's HDR").tag("2")
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 280)
+            }
+            Divider()
+            settingRow(title: "Rotation", rowIdx: 7, subtitle: "Lock game orientation or let iPadOS rotate automatically.") {
+                Picker("Rotation", selection: $prefs.rotation) {
+                    Text("Automatic").tag("auto")
+                    Text("Landscape").tag("landscape")
+                    Text("Portrait").tag("portrait")
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 280)
+            }
+            Divider()
+            settingRow(title: "Custom Viewport", rowIdx: 8, subtitle: "Sizes and moves the landscape picture while keeping its shape and touch controls in place.") {
+                Toggle("", isOn: $prefs.customViewport).labelsHidden()
+            }
+            Divider()
+            sliderRow(rowIdx: 9, title: "Picture Size (Custom Viewport)", valueText: "\(Int(round(prefs.viewportScale * 100)))%", subtitle: "Relative to Fit, in landscape (when Custom Viewport is On).") {
+                Slider(value: $prefs.viewportScale, in: 0.60...1.00, step: 0.05).tint(SwitchTheme.cyan)
+            }
+            Divider()
+            sliderRow(rowIdx: 10, title: "Horizontal Position", valueText: String(format: "%+.0f%%", prefs.viewportX * 100), subtitle: "Negative moves left; positive moves right.") {
+                Slider(value: $prefs.viewportX, in: -1.00...1.00, step: 0.25).tint(SwitchTheme.cyan)
+            }
+            Divider()
+            sliderRow(rowIdx: 11, title: "Vertical Position", valueText: String(format: "%+.0f%%", prefs.viewportY * 100), subtitle: "Negative moves up; positive moves down.") {
+                Slider(value: $prefs.viewportY, in: -1.00...1.00, step: 0.25).tint(SwitchTheme.cyan)
+            }
+            Divider()
+            settingRow(title: "Game Language", rowIdx: 12, subtitle: "Language reported to the game (Left/Right or A to cycle).") {
+                Picker("Language", selection: $prefs.gameLanguage) {
+                    ForEach(Self.languageOptions, id: \.0) { opt in
+                        Text(opt.1).tag(opt.0)
+                    }
+                }
+                .pickerStyle(.menu)
             }
         }
     }
@@ -1179,7 +1523,7 @@ private struct SwitchSettingsPane: View {
         return VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Live Memory Usage").font(.headline).id("srow_0")
+                    Text("Live Memory Usage").font(.headline)
                     Spacer()
                     Text(String(format: "%.2f GB used  •  %.2f GB available", usedGB, Double(memAvailBytes) / 1_073_741_824.0))
                         .font(.subheadline.weight(.semibold)).foregroundStyle(SwitchTheme.cyanDeep)
@@ -1199,14 +1543,14 @@ private struct SwitchSettingsPane: View {
                 }
                 .frame(height: 16)
             }
+            .padding(8)
+            .background(focusInDetail && focusedRow == 0 ? SwitchTheme.cyan.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(focusBox(0))
+            .id("srow_0")
+
             Divider()
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("RAM Limiter").font(.headline).id("srow_1")
-                    Spacer()
-                    Text(prefs.ramLimitMB == 0 ? "Automatic" : String(format: "%.1f GB", capGB))
-                        .font(.headline.monospacedDigit()).foregroundStyle(SwitchTheme.cyanDeep)
-                }
+
+            sliderRow(rowIdx: 1, title: "RAM Limiter", valueText: prefs.ramLimitMB == 0 ? "Automatic" : String(format: "%.1f GB", capGB), subtitle: "Soft memory budget respecting your iPad's available memory. Left/Right adjusts; A toggles Automatic.") {
                 Slider(
                     value: Binding(
                         get: { prefs.ramLimitMB == 0 ? 0.0 : Double(prefs.ramLimitMB) / 1024.0 },
@@ -1216,8 +1560,6 @@ private struct SwitchSettingsPane: View {
                     step: 0.5
                 )
                 .tint(SwitchTheme.cyan)
-                Text("Sets a soft memory budget respecting your iPad's available memory. Caps shader prewarming and automatically uses sparse file-backed guest memory before iPadOS memory limits are hit.")
-                    .font(.caption).foregroundStyle(SwitchTheme.muted)
             }
         }
     }
@@ -1228,18 +1570,52 @@ private struct SwitchSettingsPane: View {
                 Toggle("", isOn: $prefs.lanPlay).labelsHidden()
             }
             Divider()
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Manual Peer IP Addresses (Optional)").font(.headline).id("srow_1")
-                TextField("e.g. 192.168.1.42", text: $prefs.lanPeers)
-                    .textFieldStyle(.roundedBorder)
-                Text("Same-room Wi-Fi devices are discovered automatically. Enter a Switch or iPad's local IP here if automatic discovery is blocked by your router.")
-                    .font(.caption).foregroundStyle(SwitchTheme.muted)
+            // Controller-navigable text entry button: NEVER auto-opens the iPadOS system keyboard!
+            Button {
+                onOpenKeyboard(
+                    "Manual Peer IP Addresses",
+                    "Enter comma-separated local IP addresses (e.g. 192.168.1.42).",
+                    "e.g. 192.168.1.42",
+                    prefs.lanPeers
+                ) { newVal in
+                    prefs.lanPeers = newVal
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Manual Peer IP Addresses (Optional)").font(.headline).foregroundStyle(SwitchTheme.ink)
+                        Spacer()
+                        Label("Edit (A)", systemImage: "keyboard")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(SwitchTheme.cyan, in: Capsule())
+                    }
+                    HStack {
+                        Text(prefs.lanPeers.isEmpty ? "Tap or press A to open in-app keyboard (e.g. 192.168.1.42)" : prefs.lanPeers)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .foregroundStyle(prefs.lanPeers.isEmpty ? SwitchTheme.muted : SwitchTheme.ink)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                    .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(SwitchTheme.border, lineWidth: 1))
+                    Text("Same-room Wi-Fi devices are discovered automatically. Enter a Switch or iPad's local IP here if automatic discovery is blocked by your router.")
+                        .font(.caption).foregroundStyle(SwitchTheme.muted)
+                }
+                .padding(10)
+                .background(focusInDetail && focusedRow == 1 ? SwitchTheme.cyan.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(focusBox(1))
             }
+            .buttonStyle(.plain)
+            .id("srow_1")
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("Nearby Nintendo Switch Compatibility Note").font(.footnote.weight(.bold))
-                Text("• Stock Nintendo Switch: works for games with built-in LAN Play mode (e.g. Mario Kart 8 Deluxe LAN mode) over the same Wi-Fi. Standard Switch Local Wireless uses a proprietary Nintendo radio protocol that iPadOS does not expose.")
+                Text("• Stock Nintendo Switch: works for games with built-in LAN Play mode (e.g. Mario Kart 8 Deluxe LAN mode) over the same Wi-Fi.")
                     .font(.caption).foregroundStyle(SwitchTheme.muted)
-                Text("• Modded Switch (CFW + ldn_mitm): interoperates directly over UDP/TCP port 11452 for Local Wireless games (Pokémon battles/trades, Mario Kart Wireless Play).")
+                Text("• Modded Switch (CFW + ldn_mitm): interoperates directly over UDP/TCP port 11452 for Local Wireless games.")
                     .font(.caption).foregroundStyle(SwitchTheme.muted)
             }
             .padding(14)
@@ -1248,16 +1624,87 @@ private struct SwitchSettingsPane: View {
     }
 
     private var controlsSection: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            settingRow(title: "Controller Vibration", subtitle: "Rumble feedback on Joy-Con, Xbox, and PlayStation controllers.") {
+        VStack(alignment: .leading, spacing: 14) {
+            Button(action: onOpenControllers) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Individual Controller Remapping & Stick Inversion")
+                            .font(.headline).foregroundStyle(SwitchTheme.ink)
+                        Text("Configure buttons and invert sticks per controller (split Joy-Cons are configured separately).")
+                            .font(.caption).foregroundStyle(SwitchTheme.muted)
+                    }
+                    Spacer()
+                    Label("Open (A)", systemImage: "gamecontroller.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(SwitchTheme.cyan, in: Capsule())
+                }
+                .padding(10)
+                .background(focusInDetail && focusedRow == 0 ? SwitchTheme.cyan.opacity(0.08) : SwitchTheme.surfaceAlt.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(focusBox(0))
+            }
+            .buttonStyle(.plain)
+            .id("srow_0")
+
+            Divider()
+            settingRow(title: "Game Rumble", rowIdx: 1, subtitle: "Vibration feedback on Joy-Con, Xbox, and PlayStation controllers.") {
                 Toggle("", isOn: $prefs.rumble).labelsHidden()
             }
             Divider()
-            settingRow(title: "Touch Button Haptics", subtitle: "Short tactile feedback when pressing virtual on-screen controls.") {
+            sliderRow(rowIdx: 2, title: "Rumble Strength", valueText: "\(Int(round(prefs.rumbleGain * 100))) %", subtitle: "Scales controller vibration intensity (default 100%).") {
+                Slider(value: $prefs.rumbleGain, in: 0.0...16.0, step: 0.5).tint(SwitchTheme.cyan)
+            }
+            Divider()
+            sliderRow(rowIdx: 3, title: "Rumble Cutoff", valueText: "\(Int(round(prefs.rumbleMin * 100))) %", subtitle: "Ignores very light vibration below this threshold.") {
+                Slider(value: $prefs.rumbleMin, in: 0.0...0.90, step: 0.05).tint(SwitchTheme.cyan)
+            }
+            Divider()
+            settingRow(title: "Touch Feedback", rowIdx: 4, subtitle: "Short tactile feedback when pressing virtual on-screen controls.") {
                 Toggle("", isOn: $prefs.touchHaptics).labelsHidden()
             }
             Divider()
-            settingRow(title: "Mute Game Audio", rowIdx: 2, subtitle: "Silences game sound without changing iPad system volume.") {
+            settingRow(title: "Menu Button", rowIdx: 5, subtitle: "Appearance of the in-game corner menu button.") {
+                Picker("Menu Button", selection: $prefs.menuButton) {
+                    Text("Dimmed").tag("dim")
+                    Text("Auto-hide").tag("fade")
+                    Text("Off").tag("off")
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 260)
+            }
+            Divider()
+            settingRow(title: "Press a Button to Join", rowIdx: 6, subtitle: "Controllers join as the next free player when you press a button.") {
+                Toggle("", isOn: $prefs.pressToJoin).labelsHidden()
+            }
+            Divider()
+            settingRow(title: "Buttons by Letter", rowIdx: 7, subtitle: "Map non-Nintendo face buttons by letter instead of Nintendo physical position.") {
+                Toggle("", isOn: $prefs.buttonsByLetter).labelsHidden()
+            }
+            Divider()
+            settingRow(title: "Left Stick Dead Zone", rowIdx: 8, subtitle: "Inner dead zone for the left analog stick (Left/Right or A to cycle).") {
+                Picker("Left Dead Zone", selection: $prefs.deadzoneL) {
+                    ForEach(Self.deadzoneOptions, id: \.0) { opt in
+                        Text(opt.1).tag(opt.0)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+            Divider()
+            settingRow(title: "Right Stick Dead Zone", rowIdx: 9, subtitle: "Inner dead zone for the right analog stick (Left/Right or A to cycle).") {
+                Picker("Right Dead Zone", selection: $prefs.deadzoneR) {
+                    ForEach(Self.deadzoneOptions, id: \.0) { opt in
+                        Text(opt.1).tag(opt.0)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+            Divider()
+            settingRow(title: "Switch 2 Controllers", rowIdx: 10, subtitle: "Plays Joy-Con 2 and Pro Controller 2 over Bluetooth LE (hold Sync during play).") {
+                Toggle("", isOn: $prefs.switch2Pads).labelsHidden()
+            }
+            Divider()
+            settingRow(title: "Mute Sound", rowIdx: 11, subtitle: "Silences game sound without changing iPad system volume.") {
                 Toggle("", isOn: $prefs.muteAudio).labelsHidden()
             }
         }
@@ -1275,7 +1722,7 @@ private struct SwitchSettingsPane: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Active Saves Location").font(.headline).id("srow_0")
+                Text("Active Saves Location").font(.headline)
                 Text(SwitchLibraryStore.activeSavesRootURL.path)
                     .font(.caption.monospaced())
                     .foregroundStyle(SwitchTheme.muted)
@@ -1287,27 +1734,33 @@ private struct SwitchSettingsPane: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 14))
 
-            HStack(spacing: 12) {
-                Button(action: onChooseSavesFolder) {
+            Button(action: onChooseSavesFolder) {
+                HStack {
                     Label("Choose Saves Folder…", systemImage: "folder.badge.gearshape")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 16).padding(.vertical, 11)
-                        .background(SwitchTheme.cyan, in: Capsule())
+                    Spacer()
                 }
-                .buttonStyle(.plain)
-                .id("srow_1")
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .background(SwitchTheme.cyan, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 0 ? SwitchTheme.ink : Color.clear, lineWidth: 3))
+            }
+            .buttonStyle(.plain)
+            .id("srow_0")
 
-                Button(action: onMoveSavesFolder) {
+            Button(action: onMoveSavesFolder) {
+                HStack {
                     Label("Safely Move Saves…", systemImage: "arrow.right.doc.on.clipboard")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(SwitchTheme.ink)
-                        .padding(.horizontal, 16).padding(.vertical, 11)
-                        .background(SwitchTheme.surfaceAlt, in: Capsule())
-                        .overlay(Capsule().stroke(SwitchTheme.border, lineWidth: 1))
+                    Spacer()
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .background(SwitchTheme.surfaceAlt, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 1 ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focusInDetail && focusedRow == 1 ? 3 : 1))
             }
+            .buttonStyle(.plain)
+            .id("srow_1")
 
             Text("Safe Move copies every save file to the new folder, verifies exact file sizes match, and only removes the original copy once 100% verified.")
                 .font(.caption).foregroundStyle(SwitchTheme.muted)
@@ -1315,19 +1768,54 @@ private struct SwitchSettingsPane: View {
             Divider()
 
             Button(action: onPickPackage) {
-                Label("Import Game or Update Package (.swpkg / .swupd)", systemImage: "tray.and.arrow.down.fill")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 18).padding(.vertical, 11)
-                    .background(SwitchTheme.mint, in: Capsule())
+                HStack {
+                    Label("Import Game or Update Package (.swpkg / .swupd)", systemImage: "tray.and.arrow.down.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                }
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .background(SwitchTheme.mint, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 2 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
             }
             .buttonStyle(.plain)
+            .id("srow_2")
+
+            Button(action: resetToDefaults) {
+                HStack {
+                    Label("Reset Game Settings to Tested Defaults", systemImage: "arrow.counterclockwise")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                }
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .background(SwitchTheme.coral, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 3 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+            }
+            .buttonStyle(.plain)
+            .id("srow_3")
         }
     }
 
     private func focusBox(_ rowIdx: Int) -> some View {
         RoundedRectangle(cornerRadius: 12)
             .stroke(focusInDetail && focusedRow == rowIdx ? SwitchTheme.cyan : Color.clear, lineWidth: 2)
+    }
+
+    private func sliderRow<Control: View>(rowIdx: Int, title: String, valueText: String, subtitle: String, @ViewBuilder control: () -> Control) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title).font(.headline)
+                Spacer()
+                Text(valueText).font(.headline.monospacedDigit()).foregroundStyle(SwitchTheme.cyanDeep)
+            }
+            control()
+            Text(subtitle).font(.caption).foregroundStyle(SwitchTheme.muted)
+        }
+        .padding(8)
+        .background(focusInDetail && focusedRow == rowIdx ? SwitchTheme.cyan.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(focusBox(rowIdx))
+        .id("srow_\(rowIdx)")
     }
 
     private func settingRow<Control: View>(title: String, rowIdx: Int = -1, subtitle: String, @ViewBuilder control: () -> Control) -> some View {
@@ -1345,7 +1833,6 @@ private struct SwitchSettingsPane: View {
         .id(rowIdx >= 0 ? "srow_\(rowIdx)" : title)
     }
 }
-
 
 // MARK: - Nintendo Switch-Style User Selector Overlay (with Create/Manage & Co-op Player 2)
 
@@ -1491,18 +1978,8 @@ private struct SwitchUserSelectorOverlay: View {
                 }
 
                 if addingUser {
-                    HStack(spacing: 10) {
-                        TextField("New user nickname", text: $newUserName)
-                            .textFieldStyle(.roundedBorder)
-                        Button("Create") { createUser() }
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 16).padding(.vertical, 8)
-                            .background(SwitchTheme.cyan, in: Capsule())
-                        Button("Cancel") { addingUser = false; newUserName = ""; userError = nil }
-                            .font(.subheadline)
-                            .foregroundStyle(SwitchTheme.muted)
-                    }
+                    Text("Use the on-screen keyboard to enter a new user nickname.")
+                        .font(.caption).foregroundStyle(SwitchTheme.cyanDeep)
                 }
                 if let err = userError {
                     Text(err).font(.caption.weight(.semibold)).foregroundStyle(SwitchTheme.coral)
@@ -1542,6 +2019,23 @@ private struct SwitchUserSelectorOverlay: View {
             .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(SwitchTheme.border, lineWidth: 1))
             .shadow(color: .black.opacity(0.25), radius: 30, y: 12)
+        }
+        .overlay {
+            if addingUser {
+                SwitchOnScreenKeyboardOverlay(
+                    title: "Add New User",
+                    subtitle: "Enter a local profile nickname (max 32 characters).",
+                    placeholder: "Player nickname",
+                    initialText: newUserName,
+                    maxChars: 32,
+                    pad: pad,
+                    onCancel: { addingUser = false; newUserName = ""; userError = nil },
+                    onDone: { entered in
+                        newUserName = entered
+                        createUser()
+                    }
+                )
+            }
         }
         .onAppear { reloadUsers() }
         .onReceive(pad.commands) { cmd in

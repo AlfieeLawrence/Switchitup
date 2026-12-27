@@ -687,30 +687,43 @@ int front_user_select(const front_user *users, int count, int allow_create, int 
     return result;
 }
 
-// Software keyboard: show a UIAlertController on the main thread, the calling thread waits for the result
+extern void sw_present_in_game_keyboard(
+    const char *title, const char *sub, const char *guide, const char *initial,
+    int max_chars, char *out, int out_cap, void *ctx, void (*done_cb)(void *ctx, int ok));
+
+typedef struct {
+    dispatch_semaphore_t sem;
+    int ok;
+} sw_kbd_wait_t;
+
+static void sw_kbd_done_cb(void *ctx, int ok) {
+    sw_kbd_wait_t *w = (sw_kbd_wait_t *)ctx;
+    if (!w) return;
+    w->ok = ok;
+    dispatch_semaphore_signal(w->sem);
+}
+
+// Software keyboard: present Switchitup's lightweight controller + touch on-screen keyboard on the main thread
+// while the calling guest thread waits for the result. Never forces the iPadOS system keyboard.
 int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
-    (void)max_chars;
-    if (!g_layer) return -1;
-    __block int r = 0; __block NSString *text = nil;
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    NSString *t = title && *title ? @(title) : @"", *m = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
-    NSString *init = initial ? @(initial) : @"", *ph = guide ? @(guide) : @"";
-    front_ios_present_alert(true, ^UIAlertController *{
-        UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
-        [ac addTextFieldWithConfigurationHandler:^(UITextField *f) { f.text = init; f.placeholder = ph; }];
-        UITextField *field = ac.textFields.firstObject;
-        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; r = 1; text = field.text; dispatch_semaphore_signal(done); }]];
-        [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; dispatch_semaphore_signal(done); }]];
-        return ac;
-    }, ^{
-        dispatch_semaphore_signal(done);
-    });
-    // The guest clock keeps running meanwhile, as on the Switch (hle_swkbd.c): a freeze here as well stopped Octopath Traveler 0's frame loop for as long as the box was up and made its sound stutter
-    // (4,977 ms and 2,577 ms frames, 5,181 wakeups a second). The inline keyboard freezes around its own call (hle_swkbd.c)
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    if (!r) return 0;
-    snprintf(out, out_cap, "%s", text.UTF8String ? text.UTF8String : "");
-    return 1;
+    if (!g_layer || !out || out_cap <= 0) return -1;
+    out[0] = '\0';
+    sw_kbd_wait_t wait = { .sem = dispatch_semaphore_create(0), .ok = 0 };
+    dm_gamepad_reset();
+    sw_present_in_game_keyboard(
+        title ? title : "",
+        sub ? sub : "",
+        guide ? guide : "",
+        initial ? initial : "",
+        max_chars,
+        out,
+        out_cap,
+        &wait,
+        sw_kbd_done_cb
+    );
+    // The guest clock keeps running meanwhile, as on the Switch (hle_swkbd.c).
+    dispatch_semaphore_wait(wait.sem, DISPATCH_TIME_FOREVER);
+    return wait.ok ? 1 : 0;
 }
 
 // Error applet dialog (front.h): a UIAlertController on the main thread while the guest thread waits until dismissed. OK only: an iOS app does not terminate itself, and the
@@ -929,6 +942,26 @@ void front_ios_quit(void) {
         LOG("[RED] oe: the game did not leave the exit request handling section within %.1f s of message 4: quitting anyway, as Horizon ends it",
             wait_ns / 1e9);
         ios_quit_finish(gen);
+    });
+}
+
+// Cleanly flush saves and terminate Switchitup, working from both Home Menu (no game loaded)
+// and while a game is suspended or running (including inside FlekDeck / LiveContainer).
+void sw_shutdown_app(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ sw_shutdown_app(); }); return; }
+    [NSUserDefaults.standardUserDefaults synchronize];
+    if (g_layer && !sw_game_is_suspended()) {
+        front_ios_quit();
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        save_sync_flush(3000);
+        if (g_layer) {
+            dm_host_shutdown("power menu shutdown");
+        } else {
+            dm_session_events_end_quit();
+        }
+        _exit(0);
     });
 }
 

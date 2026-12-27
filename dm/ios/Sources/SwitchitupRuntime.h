@@ -61,6 +61,16 @@ void front_screenshot_take(void);
 
 void sw_set_saves_root(const char *path);
 
+// Cleanly flush saves and terminate Switchitup (works both from Home Menu and with a suspended game, including inside FlekDeck).
+void sw_shutdown_app(void);
+
+// Per-controller button remapping & stick inversion profile reload (DmGamepad.m).
+void sw_pad_profile_reload(void);
+
+// In-game on-screen keyboard hooks (suppresses gameplay input while keyboard is open, reattaches listeners after).
+void sw_set_keyboard_active(int on);
+void sw_gamepad_reattach_listeners(void);
+
 #ifdef __cplusplus
 }
 #endif

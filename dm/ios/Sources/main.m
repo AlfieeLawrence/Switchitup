@@ -382,6 +382,10 @@ int front_ios_boot_ok(void) { return g_boot_ok; }
 @implementation SceneDelegate
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)o {
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    NSString *savedTheme = [NSUserDefaults.standardUserDefaults stringForKey:@"sw.ui.theme"] ?: @"light";
+    if ([savedTheme isEqualToString:@"dark"]) self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    else if ([savedTheme isEqualToString:@"light"]) self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+    else self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
     self.window.rootViewController = front_ios_root();
     [self.window makeKeyAndVisible];
 }

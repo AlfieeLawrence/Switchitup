@@ -25,6 +25,24 @@ enum SwitchTheme {
     static let purple     = Color(red: 0.545, green: 0.361, blue: 0.965)
     static let xboxGreen  = Color(red: 0.086, green: 0.639, blue: 0.290)
     static let psBlue     = Color(red: 0.145, green: 0.388, blue: 0.922)
+
+    static func applyWindowTheme(_ mode: String) {
+        let style: UIUserInterfaceStyle
+        switch mode {
+        case "dark":  style = .dark
+        case "light": style = .light
+        default:      style = .unspecified
+        }
+        DispatchQueue.main.async {
+            for scene in UIApplication.shared.connectedScenes {
+                guard let ws = scene as? UIWindowScene else { continue }
+                for win in ws.windows {
+                    win.overrideUserInterfaceStyle = style
+                    win.rootViewController?.overrideUserInterfaceStyle = style
+                }
+            }
+        }
+    }
 }
 
 /// Crisp vector controller drawings for Joy-Con (L/R), Joy-Con Pair, Xbox, and PlayStation DualSense.

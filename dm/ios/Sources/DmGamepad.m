@@ -1090,10 +1090,96 @@ static uint64_t pad_live_buttons(GCControllerLiveInput *input) {
     #undef K
     return m;
 }
-// ---- Switchitup Joy-Con Pair Detection & Split / Rejoin ----
+// ---- Switchitup Joy-Con Pair Detection, Split / Rejoin & Per-Controller Profiles ----
 static _Atomic int g_jc_split_mode = 0;   // 0 = Joined Pair (Dual Joy-Con P1), 1 = Split (2 Sideways: P1 + P2)
+static _Atomic int g_sw_kbd_active = 0;   // 1 while Switchitup in-game on-screen keyboard is open
 static uint64_t g_jc_pair_btns[2];        // cached buttons when merging separate L (0) + R (1) Joy-Cons
 static float g_jc_pair_stick[2][2];
+
+// Per-controller profile table: 0=joyConL, 1=joyConR, 2=joyConPair, 3=pro, 4=xbox, 5=playstation, 6=generic
+enum { SW_PROF_COUNT = 7 };
+typedef struct {
+    int invertLX, invertLY, invertRX, invertRY, swapSticks;
+    int mapBit[8]; // target bit for [A, B, X, Y, L, R, ZL, ZR]
+} sw_pad_profile_t;
+
+static const int kSwSrcBits[8] = { B_A, B_B, B_X, B_Y, B_L, B_R, B_ZL, B_ZR };
+static NSString *const kSwProfKeys[SW_PROF_COUNT] = {
+    @"joyConL", @"joyConR", @"joyConPair", @"pro", @"xbox", @"playstation", @"generic"
+};
+static sw_pad_profile_t g_sw_profiles[SW_PROF_COUNT];
+static _Atomic int g_sw_profiles_loaded = 0;
+
+static int sw_name_to_bit(NSString *name, int fallback) {
+    if (!name.length) return fallback;
+    if ([name isEqualToString:@"A"]) return B_A;
+    if ([name isEqualToString:@"B"]) return B_B;
+    if ([name isEqualToString:@"X"]) return B_X;
+    if ([name isEqualToString:@"Y"]) return B_Y;
+    if ([name isEqualToString:@"L"]) return B_L;
+    if ([name isEqualToString:@"R"]) return B_R;
+    if ([name isEqualToString:@"ZL"]) return B_ZL;
+    if ([name isEqualToString:@"ZR"]) return B_ZR;
+    if ([name isEqualToString:@"+"]) return B_PLUS;
+    if ([name isEqualToString:@"-"]) return B_MINUS;
+    return fallback;
+}
+
+void sw_pad_profile_reload(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSArray<NSString *> *btnKeys = @[@"mapA", @"mapB", @"mapX", @"mapY", @"mapL", @"mapR", @"mapZL", @"mapZR"];
+    for (int i = 0; i < SW_PROF_COUNT; i++) {
+        NSString *p = [NSString stringWithFormat:@"sw.pad.profile.%@.", kSwProfKeys[i]];
+        sw_pad_profile_t prof;
+        prof.invertLX   = [d boolForKey:[p stringByAppendingString:@"invertLX"]] ? 1 : 0;
+        prof.invertLY   = [d boolForKey:[p stringByAppendingString:@"invertLY"]] ? 1 : 0;
+        prof.invertRX   = [d boolForKey:[p stringByAppendingString:@"invertRX"]] ? 1 : 0;
+        prof.invertRY   = [d boolForKey:[p stringByAppendingString:@"invertRY"]] ? 1 : 0;
+        prof.swapSticks = [d boolForKey:[p stringByAppendingString:@"swapSticks"]] ? 1 : 0;
+        for (int b = 0; b < 8; b++) {
+            NSString *v = [d stringForKey:[p stringByAppendingString:btnKeys[b]]];
+            prof.mapBit[b] = sw_name_to_bit(v, kSwSrcBits[b]);
+        }
+        g_sw_profiles[i] = prof;
+    }
+    atomic_store(&g_sw_profiles_loaded, 1);
+}
+
+static int sw_classify_profile(GCController *c) {
+    NSString *cat = (c.productCategory ?: @"").lowercaseString;
+    NSString *ven = (c.vendorName ?: @"").lowercaseString;
+    if ([cat containsString:@"joy-con (l/r)"] || ([cat containsString:@"joy-con"] && c.extendedGamepad != nil)) return 2;
+    if ([cat containsString:@"joy-con (l)"]) return 0;
+    if ([cat containsString:@"joy-con (r)"]) return 1;
+    if ([cat containsString:@"pro controller"] || [ven containsString:@"nintendo"]) return 3;
+    if ([cat containsString:@"xbox"] || [ven containsString:@"xbox"] || [ven containsString:@"microsoft"]) return 4;
+    if ([cat containsString:@"dualsense"] || [cat containsString:@"dualshock"] || [ven containsString:@"sony"] || [ven containsString:@"playstation"]) return 5;
+    return 6;
+}
+
+static void sw_apply_pad_profile(int profIdx, uint64_t *btns, float *lx, float *ly, float *rx, float *ry) {
+    if (!atomic_load(&g_sw_profiles_loaded)) sw_pad_profile_reload();
+    if (profIdx < 0 || profIdx >= SW_PROF_COUNT) return;
+    sw_pad_profile_t prof = g_sw_profiles[profIdx];
+    if (btns) {
+        uint64_t src = *btns;
+        uint64_t remapped = src;
+        for (int b = 0; b < 8; b++) remapped &= ~(1ull << kSwSrcBits[b]);
+        for (int b = 0; b < 8; b++) {
+            if (src & (1ull << kSwSrcBits[b])) remapped |= (1ull << prof.mapBit[b]);
+        }
+        *btns = remapped;
+    }
+    if (prof.swapSticks && lx && ly && rx && ry) {
+        float tx = *lx, ty = *ly; *lx = *rx; *ly = *ry; *rx = tx; *ry = ty;
+    }
+    if (lx && prof.invertLX) *lx = -*lx;
+    if (ly && prof.invertLY) *ly = -*ly;
+    if (rx && prof.invertRX) *rx = -*rx;
+    if (ry && prof.invertRY) *ry = -*ry;
+}
+
+void sw_set_keyboard_active(int on) { atomic_store(&g_sw_kbd_active, on ? 1 : 0); }
 
 int sw_joycon_split_mode_get(void) { return atomic_load(&g_jc_split_mode); }
 void sw_joycon_split_mode_set(int split) {
@@ -1125,9 +1211,9 @@ int sw_joycon_pair_state(void) {
 
 static void sw_report_combined_split(GCController *c, GCExtendedGamepad *g) {
     // Software Virtual Split for an iPadOS system-combined Joy-Con (L/R):
-    // Left Joy-Con (Player 1) held horizontally (90° CW):
-    //   Stick: sideways_x = +vertical_y, sideways_y = -vertical_x
-    //   Face buttons (D-pad rotated 90° CW): Up->A(Right), Right->B(Bottom), Left->X(Top), Down->Y(Left)
+    // Left Joy-Con (- / Player 1) held horizontally (SL/SR on top):
+    //   Stick: sideways_x = +vertical_y, sideways_y = -vertical_x (verified working)
+    //   Face buttons (D-pad): Up->A(Right), Right->B(Bottom), Left->X(Top), Down->Y(Left)
     uint64_t m1 = 0;
     if (g.dpad.up.isPressed)    m1 |= 1ull << B_A;
     if (g.dpad.right.isPressed) m1 |= 1ull << B_B;
@@ -1139,21 +1225,25 @@ static void sw_report_combined_split(GCController *c, GCExtendedGamepad *g) {
     if (g.leftThumbstickButton && g.leftThumbstickButton.isPressed) m1 |= 1ull << B_LS;
     float p1x =  g.leftThumbstick.yAxis.value;
     float p1y = -g.leftThumbstick.xAxis.value;
+    float z1x = 0, z1y = 0;
+    sw_apply_pad_profile(0, &m1, &p1x, &p1y, &z1x, &z1y);
 
-    // Right Joy-Con (Player 2) held horizontally (90° CCW):
-    //   Stick: sideways_x = -vertical_y, sideways_y = +vertical_x
-    //   Face buttons (Nintendo-labelled ABXY rotated 90° CCW): B(Bottom)->A(Right), Y(Left)->B(Bottom), A(Right)->X(Top), X(Top)->Y(Left)
+    // Right Joy-Con (+ / Player 2) held horizontally (90° CW so SL/SR is on top, stick on left, ABXY on right):
+    //   Stick: sideways_x = +vertical_y, sideways_y = -vertical_x
+    //   Face buttons (Nintendo-labelled ABXY rotated 90° CW): X(Top)->A(Right), A(Right)->B(Bottom), Y(Left)->X(Top), B(Bottom)->Y(Left)
     uint64_t m2 = 0;
-    if (g.buttonB.isPressed) m2 |= 1ull << B_A;
-    if (g.buttonY.isPressed) m2 |= 1ull << B_B;
-    if (g.buttonA.isPressed) m2 |= 1ull << B_X;
-    if (g.buttonX.isPressed) m2 |= 1ull << B_Y;
+    if (g.buttonX.isPressed) m2 |= 1ull << B_A;
+    if (g.buttonA.isPressed) m2 |= 1ull << B_B;
+    if (g.buttonY.isPressed) m2 |= 1ull << B_X;
+    if (g.buttonB.isPressed) m2 |= 1ull << B_Y;
     if (g.rightShoulder.isPressed) m2 |= 1ull << B_L;
     if (g.rightTrigger.isPressed)  m2 |= 1ull << B_R;
     if (g.buttonMenu.isPressed)    m2 |= 1ull << B_PLUS;
     if (g.rightThumbstickButton && g.rightThumbstickButton.isPressed) m2 |= 1ull << B_LS;
-    float p2x = -g.rightThumbstick.yAxis.value;
-    float p2y =  g.rightThumbstick.xAxis.value;
+    float p2x =  g.rightThumbstick.yAxis.value;
+    float p2y = -g.rightThumbstick.xAxis.value;
+    float z2x = 0, z2y = 0;
+    sw_apply_pad_profile(1, &m2, &p2x, &p2y, &z2x, &z2y);
 
     int32_t st1[4], st2[4];
     stick_deadzone_stick_f(p1x, p1y, stick_deadzone_for(0, STICK_DEADZONE_GC_DEFAULT), &st1[0], &st1[1]);
@@ -1167,34 +1257,42 @@ static void sw_report_combined_split(GCController *c, GCExtendedGamepad *g) {
 }
 
 static void read_pad(GCController *c) {
+    if (atomic_load(&g_sw_kbd_active)) return;
     GCExtendedGamepad *g = c.extendedGamepad;
     if (!g) {
         GCControllerLiveInput *input = pad_live_input(c);
         if (!input) return;
         id<GCDirectionPadElement> stick = pad_live_stick(input);
+        int isR = [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
         // When two separate Joy-Cons (L + R) are connected and NOT split, merge them into Player 1 Dual Joy-Con!
         if (!atomic_load(&g_jc_split_mode) && sw_joycon_pair_state() == 1) {
-            int isR = [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
             uint64_t b = pad_live_buttons(input);
+            float sx = stick.xAxis.value, sy = stick.yAxis.value;
+            // Apply paired profile (or individual L/R profile)
+            float zx = 0, zy = 0;
+            sw_apply_pad_profile(isR ? 1 : 0, &b, &sx, &sy, &zx, &zy);
             g_jc_pair_btns[isR] = b;
-            g_jc_pair_stick[isR][0] = stick.xAxis.value;
-            g_jc_pair_stick[isR][1] = stick.yAxis.value;
+            g_jc_pair_stick[isR][0] = sx;
+            g_jc_pair_stick[isR][1] = sy;
             int32_t st[4];
             stick_deadzone_stick_f(g_jc_pair_stick[0][0], g_jc_pair_stick[0][1], stick_deadzone_for(0, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
             stick_deadzone_stick_f(g_jc_pair_stick[1][0], g_jc_pair_stick[1][1], stick_deadzone_for(1, STICK_DEADZONE_GC_DEFAULT), &st[2], &st[3]);
             dm_pad_set_player(0, g_jc_pair_btns[0] | g_jc_pair_btns[1], st[0], st[1], st[2], st[3]);
             return;
         }
+        uint64_t b = pad_live_buttons(input);
+        float sx = stick.xAxis.value, sy = stick.yAxis.value, zx = 0, zy = 0;
+        sw_apply_pad_profile(isR ? 1 : 0, &b, &sx, &sy, &zx, &zy);
         if (atomic_load(&g_jc_split_mode) && sw_joycon_pair_state() == 1) {
-            int p = [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
+            int p = isR;
             int32_t st[4] = {0};
-            stick_deadzone_stick_f(stick.xAxis.value, stick.yAxis.value, stick_deadzone_for(p, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
+            stick_deadzone_stick_f(sx, sy, stick_deadzone_for(p, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
             dm_pad_players(pad_slot_mask(&g_slots) | 0x3u);
-            dm_pad_set_player(p, pad_live_buttons(input), st[0], st[1], 0, 0);
+            dm_pad_set_player(p, b, st[0], st[1], 0, 0);
             dm_haptics_apple_controller(p, c);
             return;
         }
-        pad_report(c, pad_live_buttons(input), stick.xAxis.value, stick.yAxis.value, 0, 0);
+        pad_report(c, b, sx, sy, 0, 0);
         return;
     }
     if (atomic_load(&g_jc_split_mode) && sw_joycon_pair_state() == 2 &&
@@ -1210,7 +1308,10 @@ static void read_pad(GCController *c) {
     if (g.leftThumbstickButton) K(g.leftThumbstickButton, B_LS); if (g.rightThumbstickButton) K(g.rightThumbstickButton, B_RS);
     K(g.dpad.left, B_LEFT); K(g.dpad.up, B_UP); K(g.dpad.right, B_RIGHT); K(g.dpad.down, B_DOWN);
     #undef K
-    pad_report(c, m, g.leftThumbstick.xAxis.value, g.leftThumbstick.yAxis.value, g.rightThumbstick.xAxis.value, g.rightThumbstick.yAxis.value);
+    float lx = g.leftThumbstick.xAxis.value, ly = g.leftThumbstick.yAxis.value;
+    float rx = g.rightThumbstick.xAxis.value, ry = g.rightThumbstick.yAxis.value;
+    sw_apply_pad_profile(sw_classify_profile(c), &m, &lx, &ly, &rx, &ry);
+    pad_report(c, m, lx, ly, rx, ry);
 }
 // Returns YES on first registration, so a controller waiting to join is logged once.
 static int s2pad_blocked(void);
@@ -1253,6 +1354,11 @@ static void pad_unlisten(GCController *c) {
         c.physicalInputProfile.buttons[GCInputButtonShare].pressedChangedHandler = nil;
         c.physicalInputProfile.buttons[GCInputButtonHome].pressedChangedHandler = nil;
     } else pad_live_input(c).elementValueDidChangeHandler = nil;
+}
+void sw_gamepad_reattach_listeners(void) {
+    for (GCController *c in GCController.controllers) {
+        if (pad_usable(c)) pad_listen(c);
+    }
 }
 static const char *pad_name(GCController *c) { return c.vendorName.UTF8String ?: "?"; }
 // Player lights of player p (pad_apple.h), and a log line when it has a player

@@ -294,37 +294,94 @@ final class SwitchLibraryStore: ObservableObject {
 // MARK: - Per-Game Settings Store (stored cleanly in UserDefaults, zero env var jargon in UI)
 
 struct SwitchGamePrefs: Equatable {
+    // Core & Display
     var fpsTarget: String = "60"           // "30", "40", "60"
+    var frameGen: Bool = false             // DM_FRAMEGEN (synthesizes 60 from 30)
     var opMode: String = "0"               // "0" Handheld, "1" Docked
     var dockedRes: String = "auto"         // "auto", "720", "1080", "1440", "2160"
     var renderScale: Double = 0.75         // 0.50 .. 1.00
-    var dynamicResolution: Bool = true     // Recommended ON for smooth 60 fps
-    var holdFramesWhenLate: Bool = false   // OFF avoids iPadOS GPU downclock 30 fps trap
-    var thermalCap: Bool = false           // OFF lets player push 60 fps; ON protects thermals
-    var showFPS: Bool = true
-    var rumble: Bool = true
-    var touchHaptics: Bool = true
-    var muteAudio: Bool = false
-    var ramLimitMB: Int = 0                // 0 = Automatic, else MiB (e.g. 8192 = 8.0 GB)
-    var lanPlay: Bool = false
-    var lanPeers: String = ""
+    var dynamicResolution: Bool = true     // DM_DYNAMIC_RESOLUTION
+    var presentUpscale: String = "off"     // DM_PRESENT_UPSCALE: "off", "metalfx"
+    var gameUpscaler: String = "game"      // DM_UPSCALER: "game", "metalfx"
+    var hdrMode: String = "0"              // DM_HDR: "0" Off, "1" BT.2446, "2" Game's HDR
+    var gameLanguage: String = "en-US"     // DM_LANG
+    var muteAudio: Bool = false            // DM_AUDIO_MUTE
+    var customViewport: Bool = false       // DM_VIEWPORT_CUSTOM
+    var viewportScale: Double = 1.00       // DM_VIEWPORT_SCALE: 0.60 .. 1.00
+    var viewportX: Double = 0.0            // DM_VIEWPORT_X: -1.00 .. 1.00
+    var viewportY: Double = 0.0            // DM_VIEWPORT_Y: -1.00 .. 1.00
+    var rotation: String = "auto"          // DM_ROTATION: "auto", "landscape", "portrait"
+    var showFPS: Bool = true               // DM_SHOW_FPS
+
+    // Controls
+    var touchHaptics: Bool = true          // DM_TOUCH_HAPTICS
+    var menuButton: String = "dim"         // DM_MENU_BUTTON: "dim", "fade", "off"
+    var rumble: Bool = true                // DM_RUMBLE
+    var rumbleGain: Double = 1.0           // DM_RUMBLE_GAIN: 0.0 .. 16.0
+    var rumbleMin: Double = 0.0            // DM_RUMBLE_MIN: 0.0 .. 0.9
+    var pressToJoin: Bool = false          // DM_PAD_PRESS_TO_JOIN
+    var buttonsByLetter: Bool = false      // DM_PAD_LETTERS
+    var deadzoneL: String = "default"      // DM_STICK_DEADZONE_L
+    var deadzoneR: String = "default"      // DM_STICK_DEADZONE_R
+    var switch2Pads: Bool = false          // DM_SW2
+
+    // Performance / Engine Advanced
+    var frameBuffering: Bool = false       // DM_PRESENT_SNAP
+    var metal4Pipelines: Bool = true       // DM_PSO_MTL4
+    var pipelinePrebuild: Bool = true      // DM_PSO_PREBUILD
+    var startupShaderLimit: String = "0"   // DM_PSO_WARM_MAX: "0", "3000", "6000", "12000", "20000", "30000"
+    var encodeThread: Bool = true          // DM_NVN_ENC_THREAD
+    var holdFramesWhenLate: Bool = false   // DM_FPS_HOLD ("on"/"off")
+    var thermalCap: Bool = false           // DM_THERMAL_CAP
+    var performanceHUD: Bool = false       // DM_METAL_HUD
+
+    // Memory, Local Play & Amiibo
+    var ramLimitMB: Int = 0                // 0 = Automatic, else MiB
+    var lanPlay: Bool = false              // DM_NETWORK ("lan"/"off")
+    var lanPeers: String = ""              // DM_LAN_PEERS
     var selectedAmiibo: String = ""        // filename in Documents/Amiibo/
+
+    static func testedDefaults() -> SwitchGamePrefs { SwitchGamePrefs() }
 
     static func load(for titleID: String) -> SwitchGamePrefs {
         let d = UserDefaults.standard
         let p = "sw.game.\(titleID)."
         var r = SwitchGamePrefs()
         if let v = d.string(forKey: p + "fpsTarget") { r.fpsTarget = v }
+        if d.object(forKey: p + "frameGen") != nil { r.frameGen = d.bool(forKey: p + "frameGen") }
         if let v = d.string(forKey: p + "opMode") { r.opMode = v }
         if let v = d.string(forKey: p + "dockedRes") { r.dockedRes = v }
         if d.object(forKey: p + "renderScale") != nil { r.renderScale = d.double(forKey: p + "renderScale") }
         if d.object(forKey: p + "dynamicResolution") != nil { r.dynamicResolution = d.bool(forKey: p + "dynamicResolution") }
+        if let v = d.string(forKey: p + "presentUpscale") { r.presentUpscale = v }
+        if let v = d.string(forKey: p + "gameUpscaler") { r.gameUpscaler = v }
+        if let v = d.string(forKey: p + "hdrMode") { r.hdrMode = v }
+        if let v = d.string(forKey: p + "gameLanguage") { r.gameLanguage = v }
+        if d.object(forKey: p + "muteAudio") != nil { r.muteAudio = d.bool(forKey: p + "muteAudio") }
+        if d.object(forKey: p + "customViewport") != nil { r.customViewport = d.bool(forKey: p + "customViewport") }
+        if d.object(forKey: p + "viewportScale") != nil { r.viewportScale = d.double(forKey: p + "viewportScale") }
+        if d.object(forKey: p + "viewportX") != nil { r.viewportX = d.double(forKey: p + "viewportX") }
+        if d.object(forKey: p + "viewportY") != nil { r.viewportY = d.double(forKey: p + "viewportY") }
+        if let v = d.string(forKey: p + "rotation") { r.rotation = v }
+        if d.object(forKey: p + "showFPS") != nil { r.showFPS = d.bool(forKey: p + "showFPS") }
+        if d.object(forKey: p + "touchHaptics") != nil { r.touchHaptics = d.bool(forKey: p + "touchHaptics") }
+        if let v = d.string(forKey: p + "menuButton") { r.menuButton = v }
+        if d.object(forKey: p + "rumble") != nil { r.rumble = d.bool(forKey: p + "rumble") }
+        if d.object(forKey: p + "rumbleGain") != nil { r.rumbleGain = d.double(forKey: p + "rumbleGain") }
+        if d.object(forKey: p + "rumbleMin") != nil { r.rumbleMin = d.double(forKey: p + "rumbleMin") }
+        if d.object(forKey: p + "pressToJoin") != nil { r.pressToJoin = d.bool(forKey: p + "pressToJoin") }
+        if d.object(forKey: p + "buttonsByLetter") != nil { r.buttonsByLetter = d.bool(forKey: p + "buttonsByLetter") }
+        if let v = d.string(forKey: p + "deadzoneL") { r.deadzoneL = v }
+        if let v = d.string(forKey: p + "deadzoneR") { r.deadzoneR = v }
+        if d.object(forKey: p + "switch2Pads") != nil { r.switch2Pads = d.bool(forKey: p + "switch2Pads") }
+        if d.object(forKey: p + "frameBuffering") != nil { r.frameBuffering = d.bool(forKey: p + "frameBuffering") }
+        if d.object(forKey: p + "metal4Pipelines") != nil { r.metal4Pipelines = d.bool(forKey: p + "metal4Pipelines") }
+        if d.object(forKey: p + "pipelinePrebuild") != nil { r.pipelinePrebuild = d.bool(forKey: p + "pipelinePrebuild") }
+        if let v = d.string(forKey: p + "startupShaderLimit") { r.startupShaderLimit = v }
+        if d.object(forKey: p + "encodeThread") != nil { r.encodeThread = d.bool(forKey: p + "encodeThread") }
         if d.object(forKey: p + "holdFramesWhenLate") != nil { r.holdFramesWhenLate = d.bool(forKey: p + "holdFramesWhenLate") }
         if d.object(forKey: p + "thermalCap") != nil { r.thermalCap = d.bool(forKey: p + "thermalCap") }
-        if d.object(forKey: p + "showFPS") != nil { r.showFPS = d.bool(forKey: p + "showFPS") }
-        if d.object(forKey: p + "rumble") != nil { r.rumble = d.bool(forKey: p + "rumble") }
-        if d.object(forKey: p + "touchHaptics") != nil { r.touchHaptics = d.bool(forKey: p + "touchHaptics") }
-        if d.object(forKey: p + "muteAudio") != nil { r.muteAudio = d.bool(forKey: p + "muteAudio") }
+        if d.object(forKey: p + "performanceHUD") != nil { r.performanceHUD = d.bool(forKey: p + "performanceHUD") }
         if d.object(forKey: p + "ramLimitMB") != nil { r.ramLimitMB = d.integer(forKey: p + "ramLimitMB") }
         if d.object(forKey: p + "lanPlay") != nil { r.lanPlay = d.bool(forKey: p + "lanPlay") }
         if let v = d.string(forKey: p + "lanPeers") { r.lanPeers = v }
@@ -336,16 +393,41 @@ struct SwitchGamePrefs: Equatable {
         let d = UserDefaults.standard
         let p = "sw.game.\(titleID)."
         d.set(fpsTarget, forKey: p + "fpsTarget")
+        d.set(frameGen, forKey: p + "frameGen")
         d.set(opMode, forKey: p + "opMode")
         d.set(dockedRes, forKey: p + "dockedRes")
         d.set(renderScale, forKey: p + "renderScale")
         d.set(dynamicResolution, forKey: p + "dynamicResolution")
+        d.set(presentUpscale, forKey: p + "presentUpscale")
+        d.set(gameUpscaler, forKey: p + "gameUpscaler")
+        d.set(hdrMode, forKey: p + "hdrMode")
+        d.set(gameLanguage, forKey: p + "gameLanguage")
+        d.set(muteAudio, forKey: p + "muteAudio")
+        d.set(customViewport, forKey: p + "customViewport")
+        d.set(viewportScale, forKey: p + "viewportScale")
+        d.set(viewportX, forKey: p + "viewportX")
+        d.set(viewportY, forKey: p + "viewportY")
+        d.set(rotation, forKey: p + "rotation")
+        d.set(showFPS, forKey: p + "showFPS")
+        d.set(touchHaptics, forKey: p + "touchHaptics")
+        d.set(menuButton, forKey: p + "menuButton")
+        d.set(rumble, forKey: p + "rumble")
+        d.set(rumbleGain, forKey: p + "rumbleGain")
+        d.set(rumbleMin, forKey: p + "rumbleMin")
+        d.set(pressToJoin, forKey: p + "pressToJoin")
+        d.set(buttonsByLetter, forKey: p + "buttonsByLetter")
+        d.set(deadzoneL, forKey: p + "deadzoneL")
+        d.set(deadzoneR, forKey: p + "deadzoneR")
+        d.set(switch2Pads, forKey: p + "switch2Pads")
+        d.set(frameBuffering, forKey: p + "frameBuffering")
+        d.set(metal4Pipelines, forKey: p + "metal4Pipelines")
+        d.set(pipelinePrebuild, forKey: p + "pipelinePrebuild")
+        d.set(startupShaderLimit, forKey: p + "startupShaderLimit")
+        d.set(encodeThread, forKey: p + "encodeThread")
         d.set(holdFramesWhenLate, forKey: p + "holdFramesWhenLate")
         d.set(thermalCap, forKey: p + "thermalCap")
-        d.set(showFPS, forKey: p + "showFPS")
-        d.set(rumble, forKey: p + "rumble")
-        d.set(touchHaptics, forKey: p + "touchHaptics")
-        d.set(muteAudio, forKey: p + "muteAudio")
+        d.set(performanceHUD, forKey: p + "performanceHUD")
+        d.set(performanceHUD ? "1" : "0", forKey: "launcher.DM_METAL_HUD")
         d.set(ramLimitMB, forKey: p + "ramLimitMB")
         d.set(lanPlay, forKey: p + "lanPlay")
         d.set(lanPeers, forKey: p + "lanPeers")
@@ -354,16 +436,41 @@ struct SwitchGamePrefs: Equatable {
 
     func applyToEnvironment() {
         setenv("DM_FPS_TARGET", fpsTarget, 1)
+        setenv("DM_FRAMEGEN", (fpsTarget == "30" && frameGen) ? "1" : "0", 1)
         setenv("DM_OPMODE", opMode, 1)
         setenv("DM_DISPLAY_RES", dockedRes, 1)
         setenv("DM_RENDER_SCALE", String(format: "%.2f", renderScale), 1)
         setenv("DM_DYNAMIC_RESOLUTION", dynamicResolution ? "1" : "0", 1)
+        setenv("DM_PRESENT_UPSCALE", presentUpscale, 1)
+        setenv("DM_UPSCALER", gameUpscaler, 1)
+        setenv("DM_HDR", hdrMode, 1)
+        setenv("DM_LANG", gameLanguage, 1)
+        setenv("DM_AUDIO_MUTE", muteAudio ? "1" : "0", 1)
+        setenv("DM_VIEWPORT_CUSTOM", customViewport ? "1" : "0", 1)
+        setenv("DM_VIEWPORT_SCALE", String(format: "%.2f", viewportScale), 1)
+        setenv("DM_VIEWPORT_X", String(format: "%.2f", viewportX), 1)
+        setenv("DM_VIEWPORT_Y", String(format: "%.2f", viewportY), 1)
+        setenv("DM_ROTATION", rotation, 1)
+        setenv("DM_SHOW_FPS", showFPS ? "1" : "0", 1)
+        setenv("DM_TOUCH_HAPTICS", touchHaptics ? "1" : "0", 1)
+        setenv("DM_MENU_BUTTON", menuButton, 1)
+        setenv("DM_RUMBLE", rumble ? "1" : "0", 1)
+        setenv("DM_RUMBLE_GAIN", String(format: "%.2f", rumbleGain), 1)
+        setenv("DM_RUMBLE_MIN", String(format: "%.2f", rumbleMin), 1)
+        setenv("DM_PAD_PRESS_TO_JOIN", pressToJoin ? "1" : "0", 1)
+        setenv("DM_PAD_LETTERS", buttonsByLetter ? "1" : "0", 1)
+        setenv("DM_STICK_DEADZONE_L", deadzoneL, 1)
+        setenv("DM_STICK_DEADZONE_R", deadzoneR, 1)
+        setenv("DM_SW2", switch2Pads ? "1" : "0", 1)
+        setenv("DM_PRESENT_SNAP", frameBuffering ? "1" : "0", 1)
+        setenv("DM_PSO_MTL4", metal4Pipelines ? "1" : "0", 1)
+        setenv("DM_PSO_PREBUILD", (metal4Pipelines && pipelinePrebuild) ? "1" : "0", 1)
+        setenv("DM_PSO_WARM_MAX", startupShaderLimit, 1)
+        setenv("DM_NVN_ENC_THREAD", encodeThread ? "1" : "0", 1)
         setenv("DM_FPS_HOLD", holdFramesWhenLate ? "on" : "off", 1)
         setenv("DM_THERMAL_CAP", thermalCap ? "1" : "0", 1)
-        setenv("DM_SHOW_FPS", showFPS ? "1" : "0", 1)
-        setenv("DM_RUMBLE", rumble ? "1" : "0", 1)
-        setenv("DM_TOUCH_HAPTICS", touchHaptics ? "1" : "0", 1)
-        setenv("DM_AUDIO_MUTE", muteAudio ? "1" : "0", 1)
+        setenv("DM_METAL_HUD", performanceHUD ? "1" : "0", 1)
+        setenv("MTL_HUD_ENABLED", performanceHUD ? "1" : "0", 1)
         if ramLimitMB >= 1024 {
             setenv("DM_RAM_LIMIT_MB", String(ramLimitMB), 1)
         } else {
@@ -372,6 +479,8 @@ struct SwitchGamePrefs: Equatable {
         setenv("DM_NETWORK", lanPlay ? "lan" : "off", 1)
         if !lanPeers.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             setenv("DM_LAN_PEERS", lanPeers, 1)
+        } else {
+            unsetenv("DM_LAN_PEERS")
         }
         if !selectedAmiibo.isEmpty {
             let url = SwitchAmiiboStore.amiiboDirURL.appendingPathComponent(selectedAmiibo)
@@ -379,6 +488,72 @@ struct SwitchGamePrefs: Equatable {
                 setenv("DM_AMIIBO", url.path, 1)
             }
         }
+    }
+}
+
+// MARK: - Per-Controller Button Remapping & Stick Inversion Profiles
+// Each controller type — including split Joy-Con (L) and split Joy-Con (R) separately — has its own saved profile.
+
+struct SwitchControllerProfile: Equatable {
+    static let buttonChoices = ["A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "-"]
+
+    var invertLX: Bool = false
+    var invertLY: Bool = false
+    var invertRX: Bool = false
+    var invertRY: Bool = false
+    var swapSticks: Bool = false
+    var mapA: String = "A"
+    var mapB: String = "B"
+    var mapX: String = "X"
+    var mapY: String = "Y"
+    var mapL: String = "L"
+    var mapR: String = "R"
+    var mapZL: String = "ZL"
+    var mapZR: String = "ZR"
+
+    static func load(for style: SwitchPadStyle) -> SwitchControllerProfile {
+        let d = UserDefaults.standard
+        let p = "sw.pad.profile.\(style.rawValue)."
+        var r = SwitchControllerProfile()
+        r.invertLX = d.bool(forKey: p + "invertLX")
+        r.invertLY = d.bool(forKey: p + "invertLY")
+        r.invertRX = d.bool(forKey: p + "invertRX")
+        r.invertRY = d.bool(forKey: p + "invertRY")
+        r.swapSticks = d.bool(forKey: p + "swapSticks")
+        if let v = d.string(forKey: p + "mapA") { r.mapA = v }
+        if let v = d.string(forKey: p + "mapB") { r.mapB = v }
+        if let v = d.string(forKey: p + "mapX") { r.mapX = v }
+        if let v = d.string(forKey: p + "mapY") { r.mapY = v }
+        if let v = d.string(forKey: p + "mapL") { r.mapL = v }
+        if let v = d.string(forKey: p + "mapR") { r.mapR = v }
+        if let v = d.string(forKey: p + "mapZL") { r.mapZL = v }
+        if let v = d.string(forKey: p + "mapZR") { r.mapZR = v }
+        return r
+    }
+
+    func save(for style: SwitchPadStyle) {
+        let d = UserDefaults.standard
+        let p = "sw.pad.profile.\(style.rawValue)."
+        d.set(invertLX, forKey: p + "invertLX")
+        d.set(invertLY, forKey: p + "invertLY")
+        d.set(invertRX, forKey: p + "invertRX")
+        d.set(invertRY, forKey: p + "invertRY")
+        d.set(swapSticks, forKey: p + "swapSticks")
+        d.set(mapA, forKey: p + "mapA")
+        d.set(mapB, forKey: p + "mapB")
+        d.set(mapX, forKey: p + "mapX")
+        d.set(mapY, forKey: p + "mapY")
+        d.set(mapL, forKey: p + "mapL")
+        d.set(mapR, forKey: p + "mapR")
+        d.set(mapZL, forKey: p + "mapZL")
+        d.set(mapZR, forKey: p + "mapZR")
+        sw_pad_profile_reload()
+    }
+
+    static func resetToDefaults(for style: SwitchPadStyle) -> SwitchControllerProfile {
+        let def = SwitchControllerProfile()
+        def.save(for: style)
+        return def
     }
 }
 

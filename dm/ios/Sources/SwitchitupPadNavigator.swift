@@ -1,6 +1,7 @@
 // SwitchitupPadNavigator.swift: Full controller navigation for Switchitup UI (TV & iPad).
 // Maps ALL controllers (Nintendo Joy-Con/Pro, Xbox, PlayStation) to Nintendo's physical layout:
 //   A = Right (Confirm), B = Bottom (Back), X = Top, Y = Left
+// Respects per-controller stick inversion & button remapping profiles (including split Joy-Con L & R separately).
 // Active ONLY while Switchitup menus are presented; completely detaches all handlers when
 // gameplay starts or resumes so ZERO CPU/polling overhead occurs during play.
 import Foundation
@@ -44,6 +45,15 @@ final class SwitchitupPadNavigator: ObservableObject {
         for c in GCController.controllers() { detach(c) }
     }
 
+    /// Re-attaches all connected controllers (e.g. immediately after toggling Joy-Con split mode).
+    func reattachAll() {
+        guard active else { return }
+        for c in GCController.controllers() {
+            detach(c)
+            attach(c)
+        }
+    }
+
     private func emit(_ cmd: SwitchPadCommand) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.active else { return }
@@ -51,7 +61,40 @@ final class SwitchitupPadNavigator: ObservableObject {
         }
     }
 
-    private func emitDirection(_ dx: Float, _ dy: Float) {
+    private func emitMappedButton(_ logical: String, style: SwitchPadStyle) {
+        let prof = SwitchControllerProfile.load(for: style)
+        let mapped: String
+        switch logical {
+        case "A":  mapped = prof.mapA
+        case "B":  mapped = prof.mapB
+        case "X":  mapped = prof.mapX
+        case "Y":  mapped = prof.mapY
+        case "L":  mapped = prof.mapL
+        case "R":  mapped = prof.mapR
+        case "ZL": mapped = prof.mapZL
+        case "ZR": mapped = prof.mapZR
+        default:   mapped = logical
+        }
+        switch mapped {
+        case "A":  emit(.confirm)
+        case "B":  emit(.back)
+        case "X":  emit(.secondaryX)
+        case "Y":  emit(.secondaryY)
+        case "L", "ZL": emit(.prevTab)
+        case "R", "ZR": emit(.nextTab)
+        case "+", "-":  emit(.options)
+        default:   emit(.confirm)
+        }
+    }
+
+    private func emitDirection(_ rawDx: Float, _ rawDy: Float, style: SwitchPadStyle? = nil) {
+        var dx = rawDx
+        var dy = rawDy
+        if let style {
+            let prof = SwitchControllerProfile.load(for: style)
+            if prof.invertLX { dx = -dx }
+            if prof.invertLY { dy = -dy }
+        }
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastDirTime >= 0.16 else { return }
         if abs(dx) > 0.55 && abs(dx) >= abs(dy) {
@@ -63,15 +106,27 @@ final class SwitchitupPadNavigator: ObservableObject {
         }
     }
 
+    private func classify(_ c: GCController) -> SwitchPadStyle {
+        let cat = c.productCategory.lowercased()
+        let ven = (c.vendorName ?? "").lowercased()
+        if cat.contains("joy-con (l/r)") || (cat.contains("joy-con") && c.extendedGamepad != nil) { return .joyConPair }
+        if cat.contains("joy-con (l)") { return .joyConL }
+        if cat.contains("joy-con (r)") { return .joyConR }
+        if cat.contains("xbox") || ven.contains("xbox") || ven.contains("microsoft") { return .xbox }
+        if cat.contains("dualsense") || cat.contains("dualshock") || ven.contains("sony") || ven.contains("playstation") { return .playstation }
+        if cat.contains("pro controller") || ven.contains("nintendo") { return .pro }
+        return .generic
+    }
+
     private func attach(_ c: GCController) {
         guard active else { return }
         let cat = c.productCategory
+        let style = classify(c)
         let isNintendoLabelled = (cat == "Switch Pro Controller") || cat.contains("Joy-Con")
         let isCombinedJC = cat.contains("Joy-Con (L/R)") || (cat.contains("Joy-Con") && c.extendedGamepad != nil)
         let isSplit = sw_joycon_split_mode_get() != 0
 
         if let g = c.extendedGamepad {
-            // Disable system gestures on Home & Share so iPadOS delivers them to Switchitup when permitted
             if let homeBtn = c.physicalInputProfile.buttons[GCInputButtonHome] {
                 homeBtn.preferredSystemGestureState = .disabled
                 homeBtn.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emit(.home) } }
@@ -82,39 +137,36 @@ final class SwitchitupPadNavigator: ObservableObject {
             }
 
             if isCombinedJC && isSplit {
-                // Split combined Joy-Con in menus: Player 1 (Left Joy-Con held sideways 90° CW)
-                // Stick rotated 90° CW: sideways_x = +vertical_y, sideways_y = -vertical_x
-                g.leftThumbstick.valueChangedHandler = { [weak self] _, x, y in self?.emitDirection(y, -x) }
-                // Sideways Left Joy-Con face diamond (D-pad rotated 90° CW): Up->A(Right), Right->B(Bottom), Left->X(Top), Down->Y(Left)
-                g.dpad.up.pressedChangedHandler    = { [weak self] _, _, down in if down { self?.emit(.confirm) } }
-                g.dpad.right.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emit(.back) } }
-                g.dpad.left.pressedChangedHandler  = { [weak self] _, _, down in if down { self?.emit(.secondaryX) } }
-                g.dpad.down.pressedChangedHandler  = { [weak self] _, _, down in if down { self?.emit(.secondaryY) } }
-                // Also allow Right Joy-Con (P2) sideways 90° CCW to navigate menus
-                g.rightThumbstick.valueChangedHandler = { [weak self] _, x, y in self?.emitDirection(-y, x) }
-                g.buttonB.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emit(.confirm) } }
-                g.buttonY.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emit(.back) } }
-                g.buttonA.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emit(.secondaryX) } }
-                g.buttonX.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emit(.secondaryY) } }
+                // Split combined Joy-Con in menus:
+                // Player 1: Left Joy-Con (-) held horizontally (verified working)
+                g.leftThumbstick.valueChangedHandler = { [weak self] _, x, y in self?.emitDirection(y, -x, style: .joyConL) }
+                g.dpad.up.pressedChangedHandler    = { [weak self] _, _, down in if down { self?.emitMappedButton("A", style: .joyConL) } }
+                g.dpad.right.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emitMappedButton("B", style: .joyConL) } }
+                g.dpad.left.pressedChangedHandler  = { [weak self] _, _, down in if down { self?.emitMappedButton("X", style: .joyConL) } }
+                g.dpad.down.pressedChangedHandler  = { [weak self] _, _, down in if down { self?.emitMappedButton("Y", style: .joyConL) } }
+                // Player 2: Right Joy-Con (+) held horizontally (90° CW: SL/SR on top, stick on left, ABXY on right)
+                g.rightThumbstick.valueChangedHandler = { [weak self] _, x, y in self?.emitDirection(y, -x, style: .joyConR) }
+                g.buttonX.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emitMappedButton("A", style: .joyConR) } }
+                g.buttonA.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emitMappedButton("B", style: .joyConR) } }
+                g.buttonY.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emitMappedButton("X", style: .joyConR) } }
+                g.buttonB.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emitMappedButton("Y", style: .joyConR) } }
             } else {
-                // Unified Nintendo physical layout (A=Right, B=Bottom, X=Top, Y=Left) for ALL controllers!
-                // On Nintendo controllers GameController maps by label (buttonA=Right, buttonB=Bottom, buttonX=Top, buttonY=Left).
-                // On Xbox/PlayStation controllers GameController maps buttonB=Right, buttonA=Bottom, buttonY=Top, buttonX=Left.
+                // Unified Nintendo physical layout (A=Right, B=Bottom, X=Top, Y=Left) for ALL controllers
                 let confirmBtn = isNintendoLabelled ? g.buttonA : g.buttonB
                 let backBtn    = isNintendoLabelled ? g.buttonB : g.buttonA
                 let xBtn       = isNintendoLabelled ? g.buttonX : g.buttonY
                 let yBtn       = isNintendoLabelled ? g.buttonY : g.buttonX
 
-                confirmBtn.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emit(.confirm) } }
-                backBtn.pressedChangedHandler    = { [weak self] _, _, down in if down { self?.emit(.back) } }
-                xBtn.pressedChangedHandler       = { [weak self] _, _, down in if down { self?.emit(.secondaryX) } }
-                yBtn.pressedChangedHandler       = { [weak self] _, _, down in if down { self?.emit(.secondaryY) } }
+                confirmBtn.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emitMappedButton("A", style: style) } }
+                backBtn.pressedChangedHandler    = { [weak self] _, _, down in if down { self?.emitMappedButton("B", style: style) } }
+                xBtn.pressedChangedHandler       = { [weak self] _, _, down in if down { self?.emitMappedButton("X", style: style) } }
+                yBtn.pressedChangedHandler       = { [weak self] _, _, down in if down { self?.emitMappedButton("Y", style: style) } }
                 g.dpad.valueChangedHandler = { [weak self] _, x, y in self?.emitDirection(x, y) }
-                g.leftThumbstick.valueChangedHandler = { [weak self] _, x, y in self?.emitDirection(x, y) }
+                g.leftThumbstick.valueChangedHandler = { [weak self] _, x, y in self?.emitDirection(x, y, style: style) }
             }
 
-            g.leftShoulder.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emit(.prevTab) } }
-            g.rightShoulder.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emit(.nextTab) } }
+            g.leftShoulder.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emitMappedButton("L", style: isCombinedJC && isSplit ? .joyConL : style) } }
+            g.rightShoulder.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emitMappedButton("R", style: isCombinedJC && isSplit ? .joyConR : style) } }
             g.buttonMenu.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emit(.options) } }
         } else {
             // Standalone single Joy-Con (L or R) held sideways via GCControllerLiveInput
@@ -122,14 +174,14 @@ final class SwitchitupPadNavigator: ObservableObject {
             input.elementValueDidChangeHandler = { [weak self] state, el in
                 guard let self else { return }
                 if let dpad = (state.dpads[GCInputLeftThumbstick] ?? state.dpads[GCInputDirectionPad]) {
-                    self.emitDirection(dpad.xAxis.value, dpad.yAxis.value)
+                    self.emitDirection(dpad.xAxis.value, dpad.yAxis.value, style: style)
                 }
-                if el === state.buttons[GCInputButtonX], state.buttons[GCInputButtonX]?.pressedInput.isPressed == true { self.emit(.confirm) }
-                if el === state.buttons[GCInputButtonA], state.buttons[GCInputButtonA]?.pressedInput.isPressed == true { self.emit(.back) }
-                if el === state.buttons[GCInputButtonY], state.buttons[GCInputButtonY]?.pressedInput.isPressed == true { self.emit(.secondaryX) }
-                if el === state.buttons[GCInputButtonB], state.buttons[GCInputButtonB]?.pressedInput.isPressed == true { self.emit(.secondaryY) }
-                if el === state.buttons[GCInputLeftShoulder], state.buttons[GCInputLeftShoulder]?.pressedInput.isPressed == true { self.emit(.prevTab) }
-                if el === state.buttons[GCInputRightShoulder], state.buttons[GCInputRightShoulder]?.pressedInput.isPressed == true { self.emit(.nextTab) }
+                if el === state.buttons[GCInputButtonX], state.buttons[GCInputButtonX]?.pressedInput.isPressed == true { self.emitMappedButton("A", style: style) }
+                if el === state.buttons[GCInputButtonA], state.buttons[GCInputButtonA]?.pressedInput.isPressed == true { self.emitMappedButton("B", style: style) }
+                if el === state.buttons[GCInputButtonY], state.buttons[GCInputButtonY]?.pressedInput.isPressed == true { self.emitMappedButton("X", style: style) }
+                if el === state.buttons[GCInputButtonB], state.buttons[GCInputButtonB]?.pressedInput.isPressed == true { self.emitMappedButton("Y", style: style) }
+                if el === state.buttons[GCInputLeftShoulder], state.buttons[GCInputLeftShoulder]?.pressedInput.isPressed == true { self.emitMappedButton("L", style: style) }
+                if el === state.buttons[GCInputRightShoulder], state.buttons[GCInputRightShoulder]?.pressedInput.isPressed == true { self.emitMappedButton("R", style: style) }
                 if el === state.buttons[GCInputButtonMenu], state.buttons[GCInputButtonMenu]?.pressedInput.isPressed == true { self.emit(.options) }
             }
         }
