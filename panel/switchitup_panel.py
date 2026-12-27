@@ -21,9 +21,40 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 PANEL_DIR = Path(__file__).resolve().parent
 DATA_DIR = PANEL_DIR / "data"
-PKG_DIR = DATA_DIR / "packages"
 OUT_DIR = DATA_DIR / "out"
-PKG_DIR.mkdir(parents=True, exist_ok=True)
+WSL_DISTRO = os.environ.get("GAMESTOPAD_WSL_DISTRO", "Ubuntu-24.04")
+
+
+def wsl_home() -> str:
+    rc, out, _ = run_cmd(["wsl", "-d", WSL_DISTRO, "--", "bash", "-c", "echo $HOME"], timeout=20)
+    home = out.replace("\x00", "").strip()
+    return home if rc == 0 and home.startswith("/") else ""
+
+
+WSL_HOME = ""
+
+
+def choose_pkg_dir() -> Path:
+    """Converted packages hold the shaders (several GB) and game data (tens of GB). On Windows they
+    go into the WSL2 file system, beside the build caches, where there is room and large files can be
+    hardlinked instead of copied. Elsewhere: panel/data/packages."""
+    global WSL_HOME
+    override = os.environ.get("SWITCHITUP_PACKAGES")
+    if override:
+        return Path(override)
+    if sys.platform == "win32":
+        WSL_HOME = wsl_home()
+        if WSL_HOME:
+            for prefix in ("\\\\wsl.localhost\\", "\\\\wsl$\\"):
+                cand = Path(prefix + WSL_DISTRO + WSL_HOME.replace("/", "\\")) / "switchitup-packages"
+                try:
+                    cand.mkdir(parents=True, exist_ok=True)
+                    return cand
+                except OSError:
+                    continue
+    return DATA_DIR / "packages"
+
+
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 HOST = "127.0.0.1"
@@ -242,6 +273,39 @@ print(json.dumps(out))
     return []
 
 
+def inspect_input(path: str) -> dict:
+    """Identify a selected game/update file so the panel can fill in title ID, name and update flag."""
+    path = (path or "").strip().strip('"')
+    if not path:
+        return {"ok": False, "error": "no path"}
+    if sys.platform == "win32":
+        cmd = ["wsl", "-d", "Ubuntu-24.04", "--", "python3", f"{win_to_wsl(str(REPO))}/scripts/convert_swpkg.py", "--inspect", "--input", win_to_wsl(path)]
+    else:
+        cmd = [sys.executable, str(REPO / "scripts/convert_swpkg.py"), "--inspect", "--input", path]
+    rc, out, err = run_cmd(cmd, timeout=60)
+    try:
+        start = out.index("{")
+        info = json.loads(out[start:])
+    except Exception:
+        return {"ok": False, "error": (err or out or "could not inspect").strip().splitlines()[-1] if (err or out).strip() else "could not inspect"}
+    tid = (info.get("title_id") or "").upper()
+    name = info.get("name") or ""
+    if not name and tid:
+        gtsv = REPO / "dm/games" / tid / "game.tsv"
+        if gtsv.is_file():
+            for line in gtsv.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("name\t"):
+                    name = line.split("\t", 1)[1].strip()
+                    break
+    return {"ok": rc == 0, "title_id": tid, "name": name, "version": info.get("version", ""),
+            "is_update": bool(info.get("is_update")), "kind": info.get("kind", ""),
+            "error": "" if rc == 0 else (err or out).strip()[-300:]}
+
+
+PKG_DIR = choose_pkg_dir()
+PKG_DIR.mkdir(parents=True, exist_ok=True)
+
+
 def browse_path(mode: str = "file") -> str:
     if sys.platform != "win32":
         return ""
@@ -355,35 +419,82 @@ def stream_proc(cmd: list[str], append) -> int:
     return proc.wait()
 
 
+def choose_source(payload: dict) -> tuple[str, str]:
+    """Return (source, origin). A browsed/typed file or folder always wins over the cached-build dropdown."""
+    input_path = (payload.get("input_path") or "").strip().strip('"')
+    build_dir = (payload.get("build_dir") or "").strip().strip('"')
+    if input_path:
+        return input_path, "selected"
+    if build_dir:
+        return build_dir, "cached"
+    return "", ""
+
+
 def run_convert_job(payload: dict) -> str:
     title_id = (payload.get("title_id") or "").strip().upper()
     name = (payload.get("name") or "").strip()
     version = (payload.get("version") or "").strip()
     is_update = bool(payload.get("is_update"))
-    build_dir = (payload.get("build_dir") or "").strip()
-    input_path = (payload.get("input_path") or "").strip()
+    source, origin = choose_source(payload)
     patched = (payload.get("patched") or "").strip()
     extract = (payload.get("extract") or "").strip()
     msl = (payload.get("msl") or "").strip()
     romfs = (payload.get("romfs") or "").strip()
     icon = (payload.get("icon") or "").strip()
-    include_romfs = bool(payload.get("include_romfs", False))
+    # Default: a new game package includes its game data. "reuse_ipad_data" leaves it out.
+    reuse_ipad_data = bool(payload.get("reuse_ipad_data", False))
     include_msl = bool(payload.get("include_msl", True))
+    manual = bool(patched or extract or msl or romfs)
 
     def work(append) -> bool:
+        if not source and not manual:
+            append("ERROR: choose a game file, a folder, or a cached build first.")
+            return False
         if sys.platform == "win32":
             wsl_repo = win_to_wsl(str(REPO))
             wsl_out = win_to_wsl(str(PKG_DIR))
-            cmd = ["wsl", "-d", "Ubuntu-24.04", "--", "python3", f"{wsl_repo}/scripts/pack_swpkg.py", "--out", wsl_out]
+            prefix = ["wsl", "-d", "Ubuntu-24.04", "--", "python3"]
             conv = win_to_wsl
         else:
-            cmd = [sys.executable, str(REPO / "scripts/pack_swpkg.py"), "--out", str(PKG_DIR)]
+            wsl_repo = str(REPO)
+            wsl_out = str(PKG_DIR)
+            prefix = [sys.executable]
             conv = lambda x: x
 
-        if build_dir:
-            cmd += ["--build-dir", conv(build_dir)]
-        elif input_path:
-            cmd += ["--input", conv(input_path)]
+        if manual:
+            # Advanced overrides: package exactly the folders given.
+            cmd = prefix + [f"{wsl_repo}/scripts/pack_swpkg.py", "--out", wsl_out]
+            if patched:
+                cmd += ["--patched", conv(patched)]
+            elif source:
+                cmd += ["--build-dir", conv(source)]
+        else:
+            cmd = prefix + [f"{wsl_repo}/scripts/convert_swpkg.py", "--out", wsl_out, "--input", conv(source)]
+            cmd.append("--link-large")
+            if reuse_ipad_data:
+                cmd.append("--reuse-ipad-data")
+            if not include_msl:
+                cmd.append("--no-msl")
+            if is_update:
+                cmd.append("--update")
+            if title_id:
+                cmd += ["--title-id", title_id]
+            if name:
+                cmd += ["--name", name]
+            if version:
+                cmd += ["--version", version]
+            if icon:
+                cmd += ["--icon", conv(icon)]
+            append(f"Source ({origin}): {source}")
+            rc = stream_proc(cmd, append)
+            if rc == 0:
+                append("Conversion complete! Your package is ready to push to iPad.")
+                return True
+            append(f"Conversion failed (exit code {rc}).")
+            return False
+
+        if extract:
+            cmd += ["--extract", conv(extract)]
         if title_id:
             cmd += ["--title-id", title_id]
         if name:
@@ -400,7 +511,7 @@ def run_convert_job(payload: dict) -> str:
             cmd += ["--romfs", conv(romfs)]
         if icon:
             cmd += ["--icon", conv(icon)]
-        if not include_romfs and not romfs:
+        if reuse_ipad_data and not romfs:
             cmd += ["--no-romfs"]
         if not include_msl and not msl:
             cmd += ["--no-msl"]
@@ -513,9 +624,9 @@ def run_build_ipa_job(payload: dict) -> str:
         if sys.platform == "win32":
             wsl_repo = win_to_wsl(str(REPO))
             wsl_out = win_to_wsl(str(out_ipa))
-            cmd = ["wsl", "-d", "Ubuntu-24.04", "--", "python3", f"{wsl_repo}/scripts/build_universal_ipa.py", "--out", wsl_out]
+            cmd = ["wsl", "-d", "Ubuntu-24.04", "--", "python3", f"{wsl_repo}/scripts/build_switchitup_ipa.py", "--out", wsl_out]
         else:
-            cmd = [sys.executable, str(REPO / "scripts/build_universal_ipa.py"), "--out", str(out_ipa)]
+            cmd = [sys.executable, str(REPO / "scripts/build_switchitup_ipa.py"), "--out", str(out_ipa)]
         rc = stream_proc(cmd, append)
         if rc == 0:
             append(f"Switchitup.ipa saved to {out_ipa}")
@@ -598,7 +709,7 @@ HTML = """<!doctype html>
 <main>
   <section class="card">
     <h2>1. Convert Game or Update <span style="font-size:12px;color:var(--muted);font-weight:500;">Reuses WSL2 caches automatically</span></h2>
-    <p class="sub">Pick a cached WSL2 build or browse for a Switch game file (.nup / .xci / .nsp) or folder — Title ID, name, and version fill in automatically.</p>
+    <p class="sub">Browse for an original Switch game or update (.nup / .xci / .nsp) or a folder. It is extracted, its code rewritten and its shaders prepared, then saved as a .swpkg (or .swupd for an update). A cached WSL2 build of the same version is reused. Title ID and name fill in automatically.</p>
     <div class="row">
       <div>
         <label>Quick-Pick Cached WSL2 Build (fastest — no rebuild)</label>
@@ -608,9 +719,9 @@ HTML = """<!doctype html>
         </div>
       </div>
       <div>
-        <label>Or Browse for Game File / Folder</label>
+        <label>Game or Update File / Folder</label>
         <div class="input-group">
-          <input id="inputPath" placeholder="e.g. C:\\Games\\Game.nup or cached build folder"/>
+          <input id="inputPath" placeholder="e.g. C:\\Games\\Game.nup or cached build folder" onchange="inputChosen()"/>
           <button class="secondary" onclick="browseInto('inputPath','file')">File</button>
           <button class="secondary" onclick="browseInto('inputPath','folder')">Folder</button>
         </div>
@@ -619,12 +730,12 @@ HTML = """<!doctype html>
     <div class="row">
       <div><label>Display Name (auto-detected)</label><input id="gName" placeholder="Auto-detected from game"/></div>
       <div><label>Title ID (auto-detected)</label><input id="gTid" placeholder="16-hex Title ID"/></div>
-      <div><label>Version</label><input id="gVer" placeholder="1.0.0"/></div>
+      <div><label>Version</label><input id="gVer" placeholder="Auto-detected from game"/></div>
     </div>
     <div class="checkbox-row">
       <label><input type="checkbox" id="gIsUpd"/> Package as Update / DLC (.swupd)</label>
       <label><input type="checkbox" id="gIncludeMsl" checked/> Include Metal Shaders</label>
-      <label><input type="checkbox" id="gIncludeRomfs"/> Include RomFS.img (large — untick if already on iPad)</label>
+      <label><input type="checkbox" id="gReuseData"/> Game data is already on the iPad (leave RomFS.img out)</label>
     </div>
     <div class="actions">
       <button onclick="convertGame()">Convert to Switchitup Package</button>
@@ -689,7 +800,7 @@ async function api(path, body) {
 }
 async function browseInto(id, mode) {
   const d = await api("/api/browse?mode=" + mode);
-  if (d.path) { document.getElementById(id).value = d.path; document.getElementById("cachedSelect").value = ""; }
+  if (d.path) { document.getElementById(id).value = d.path; await inputChosen(); }
 }
 async function refreshCached() {
   cachedBuilds = (await api("/api/cached_builds")) || [];
@@ -698,6 +809,21 @@ async function refreshCached() {
   sel.innerHTML = "<option value=\"\">-- Choose a cached WSL2 build --</option>" + cachedBuilds.map(function(b, i) {
     return "<option value=\"" + i + "\">" + b.name + " (" + b.title_id + ") v" + b.version + " · " + b.modules.length + " modules" + (b.msl ? " + Shaders" : "") + "</option>";
   }).join("");
+}
+async function inputChosen() {
+  document.getElementById("cachedSelect").value = "";
+  document.getElementById("gName").value = "";
+  document.getElementById("gTid").value = "";
+  document.getElementById("gVer").value = "";
+  document.getElementById("gIsUpd").checked = false;
+  const path = document.getElementById("inputPath").value.trim();
+  if (!path) return;
+  const d = await api("/api/inspect?path=" + encodeURIComponent(path));
+  if (document.getElementById("inputPath").value.trim() !== path) return;
+  if (d.title_id) document.getElementById("gTid").value = d.title_id;
+  if (d.name) document.getElementById("gName").value = d.name;
+  if (d.version) document.getElementById("gVer").value = d.version;
+  document.getElementById("gIsUpd").checked = !!d.is_update;
 }
 function applyCachedBuild() {
   const idx = document.getElementById("cachedSelect").value;
@@ -763,7 +889,7 @@ async function convertGame() {
     build_dir: buildDir, input_path: document.getElementById("inputPath").value,
     title_id: document.getElementById("gTid").value, name: document.getElementById("gName").value,
     version: document.getElementById("gVer").value, is_update: document.getElementById("gIsUpd").checked,
-    include_msl: document.getElementById("gIncludeMsl").checked, include_romfs: document.getElementById("gIncludeRomfs").checked,
+    include_msl: document.getElementById("gIncludeMsl").checked, reuse_ipad_data: document.getElementById("gReuseData").checked,
     patched: document.getElementById("gPatched").value, extract: document.getElementById("gExtract").value,
     msl: document.getElementById("gMsl").value, romfs: document.getElementById("gRomfs").value, icon: document.getElementById("gIcon").value
   });
@@ -817,6 +943,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(detect_devices())
         elif parsed.path == "/api/containers":
             self._json(detect_containers(qs.get("udid", [""])[0]))
+        elif parsed.path == "/api/inspect":
+            self._json(inspect_input(qs.get("path", [""])[0]))
         elif parsed.path == "/api/cached_builds":
             self._json(detect_cached_builds())
         elif parsed.path == "/api/browse":

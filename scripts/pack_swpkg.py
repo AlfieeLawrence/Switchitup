@@ -118,11 +118,7 @@ def inspect_build_dir(build_dir: Path) -> dict:
         pdir = patched_candidates[0]
         info["patched"] = str(pdir)
         info["modules"] = sorted(f.name.replace(".fixups.tsv", "") for f in pdir.glob("*.fixups.tsv"))
-        vm = re.search(r"v(\d+)", pdir.name)
-        if vm:
-            raw_v = int(vm.group(1))
-            major = (raw_v >> 16) & 0xFFFF
-            info["version"] = f"1.{major}.0" if major > 0 else "1.0.0"
+        info["package_version"] = pdir.name.removeprefix("patched_") if pdir.name.startswith("patched_") else ""
 
     # Extract dir: extract/v* or extract
     ext_root = build_dir / "extract"
@@ -145,6 +141,7 @@ def inspect_build_dir(build_dir: Path) -> dict:
             info["publisher"] = nacp_p
         if nacp_v:
             info["version"] = nacp_v
+            info["display_version_known"] = True
 
     # Metal shaders: shader/ios or ios_msl or msl
     for srel in ("shader/ios", "ios_msl", "msl"):
@@ -152,6 +149,24 @@ def inspect_build_dir(build_dir: Path) -> dict:
         if sdir.is_dir() and any(sdir.glob("*.img")):
             info["msl"] = str(sdir)
             break
+
+    # Display version from the profile's build rows (build<TAB>v<N><TAB><display version>)
+    if not info.get("display_version_known"):
+        pv = info.get("package_version") or ""
+        prof = Path(info["profile_dir"]) if info.get("profile_dir") else None
+        cands = [prof / "game.tsv"] if prof else []
+        if info["title_id"]:
+            cands.append(REPO / "dm/games" / info["title_id"] / "game.tsv")
+        for gtsv in cands:
+            if not pv or not gtsv.is_file():
+                continue
+            for line in gtsv.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split("	")
+                if len(parts) >= 3 and parts[0] == "build" and parts[1] == pv and parts[2].strip():
+                    info["version"] = parts[2].strip()
+                    break
+            if info["version"] != "1.0.0":
+                break
 
     # Fallback name from dm/games/<TitleID>/game.tsv or known Title IDs
     if not info["name"] and info["title_id"]:
@@ -188,6 +203,32 @@ def extract_icon_png(src_icon: Path | None, dst_png: Path, size: int = 512) -> b
         return True
 
 
+def has_code_signature(path: Path) -> bool:
+    """True when a thin arm64 Mach-O file carries an LC_CODE_SIGNATURE load command."""
+    import struct
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    if len(data) < 32:
+        return False
+    magic, _cpu, _sub, _ft, ncmds, _sz, _fl, _res = struct.unpack_from("<8I", data, 0)
+    if magic != 0xFEEDFACF:
+        return False
+    off = 32
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            return False
+        cmd, size = struct.unpack_from("<2I", data, off)
+        if size < 8:
+            return False
+        if cmd == 0x1D:
+            _doff, dsize = struct.unpack_from("<2I", data, off + 8)
+            return dsize > 0
+        off += size
+    return False
+
+
 def build_game_dylib(patched_dir: Path, modules: list[str], out_dylib: Path, title_id: str,
                      tag: str = "", jit_img: Path | None = None) -> None:
     """Compile embed.S + sw_game_anchor.c into an ARM64 iOS Mach-O .dylib on Linux/WSL2 or macOS."""
@@ -220,8 +261,13 @@ def build_game_dylib(patched_dir: Path, modules: list[str], out_dylib: Path, tit
             lld = hostcfg.root(env) / "darwin/bin/ld64.lld"
             clang = [str(usr / "bin/clang")]
             link_extra = [f"--ld-path={lld}", "-fuse-ld=lld", "-resource-dir", str(hostcfg.device_runtime(env))]
-            rcodesign = shutil.which("rcodesign") or str(Path.home() / ".cargo/bin/rcodesign")
-            sign_cmd = [rcodesign, "sign", str(out_dylib)] if Path(rcodesign).is_file() else []
+            # The Linux host's codesign stand-in (dm/tools/linux_host/bin/codesign -> apple_tools.py),
+            # the same ad-hoc signing Switchitup.ipa gets. Called through apple_tools.py because a
+            # Windows checkout stores the bin/ links as plain files holding the link target.
+            signer = LINUX_HOST / "apple_tools.py"
+            if not signer.is_file():
+                raise SystemExit(f"Error: signing tool not found: {signer}")
+            sign_cmd = [sys.executable, str(signer), "codesign", "--force", "-s", "-", str(out_dylib)]
 
         target = "arm64-apple-ios26.0"
         embed_o = td_path / "embed.o"
@@ -234,8 +280,13 @@ def build_game_dylib(patched_dir: Path, modules: list[str], out_dylib: Path, tit
             "-Wl,-headerpad,0x1000", *segprot_flags,
             str(embed_o), str(anchor_o), "-o", str(out_dylib),
         ], check=True)
-        if sign_cmd:
-            subprocess.run(sign_cmd, check=True)
+        signed = subprocess.run(sign_cmd, capture_output=True, text=True)
+        if signed.returncode != 0:
+            raise SystemExit(f"Error: signing {out_dylib.name} failed (exit {signed.returncode}): "
+                             f"{(signed.stderr or signed.stdout).strip()}")
+        if not has_code_signature(out_dylib):
+            raise SystemExit(f"Error: {out_dylib} has no code signature after signing; refusing to package it.")
+        print(f"Signed {out_dylib.name} (ad-hoc code signature present).")
 
 
 def copy_dm_tables(patched_dir: Path, extract_dir: Path | None, profile_dir: Path | None,
@@ -320,7 +371,7 @@ def package_game(args: argparse.Namespace) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Compile code/game.dylib (if patched modules provided)
-    modules = args.modules.split() if args.modules else auto.get("modules") or []
+    modules = args.modules.split() if args.modules else []
     if not modules and patched_dir.is_dir():
         modules = sorted(p.name.replace(".fixups.tsv", "") for p in patched_dir.glob("*.fixups.tsv"))
     has_dylib = False

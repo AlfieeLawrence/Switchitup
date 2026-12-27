@@ -5394,6 +5394,13 @@ def _main(args, cleanup):
     g = finalize_provisional_programs(g, programs, provisional)
     merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
     if programs and romfs_mode == 'separate': raise BuildError('a game of several programs keeps its files in the app (ROMFS / --romfs bundle): Documents holds one RomFS image, one program\'s')
+    if os.environ.get('SWITCHITUP_PACKAGE_ONLY') == '1':   # the Switchitup panel packages the build folder itself (.swpkg / .swupd): stop before the per-game IPA
+        rmtree(work / 'tmp')
+        say(f'SWITCHITUP_BUILD_DIR={work}')
+        say(f'SWITCHITUP_PACKAGE_VERSION={pkg_ver}')
+        say(f'prepared build folder: {work} (no IPA: SWITCHITUP_PACKAGE_ONLY=1)')
+        PROG.end()
+        return
     if not prepare_xcode and free_gb(out_ipa.parent) < 5: raise BuildError(f'less than 5 GB free on the volume of {out_ipa.parent}')
     say('preparing the Xcode project' if prepare_xcode else f'building the IPA → {out_ipa}')
     ipa_work = work / ('ipa-speedfix' if ios_variant else 'ipa')
