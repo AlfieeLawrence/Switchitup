@@ -934,6 +934,10 @@ void front_ios_quit(void) {
 
 // Cleanly suspend the running game, flush cloud saves, and return to the Switchitup Home Menu without crashing.
 // Unlike front_ios_quit() (which calls _exit(0)), this keeps the process alive and safe inside FlekDeck/LiveContainer.
+static int g_audio_bg, g_audio_intr;
+void front_ios_audio_session(void);
+static void front_ios_audio_apply(void);
+
 void front_ios_return_to_menu(void) {
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_ios_return_to_menu(); }); return; }
     if (!g_root || !g_root.game) return;
@@ -1044,7 +1048,7 @@ int dm_ios_output_channels(void) { return (int)AVAudioSession.sharedInstance.out
 // Real audio output is suspended (the silent sink paces the game) while the app is in the background or another audio session has interrupted ours (Siri, an alarm, a call).
 // Without the interruption observer the AudioUnits stayed "started" while iOS no longer called them, and a game waiting for its buffers back lost its sound until restart.
 // All of this runs on the main queue, like the scene callbacks
-static int g_audio_bg, g_audio_intr;
+// g_audio_bg, g_audio_intr declared above
 static void front_ios_audio_apply(void) { dm_audio_suspend(g_audio_bg || g_audio_intr); }
 static void front_ios_audio_mute_changed(void) { if (!g_audio_bg && !g_audio_intr) front_ios_audio_session(); }
 static BOOL front_ios_same_outputs(NSArray<AVAudioSessionPortDescription *> *previous, NSArray<AVAudioSessionPortDescription *> *current) {

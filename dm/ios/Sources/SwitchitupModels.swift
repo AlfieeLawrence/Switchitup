@@ -21,7 +21,7 @@ final class SwitchIconCache {
 
     func image(at url: URL?, maxPixelSize: CGFloat = 384) -> UIImage? {
         guard let url else { return nil }
-        let key = "(url.path)#(Int(maxPixelSize))" as NSString
+        let key = "\(url.path)#\(Int(maxPixelSize))" as NSString
         if let hit = cache.object(forKey: key) { return hit }
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let opts: [CFString: Any] = [
@@ -131,7 +131,7 @@ final class SwitchLibraryStore: ObservableObject {
         let iconCandidate = dir.appendingPathComponent(iconName)
         let iconURL = fm.fileExists(atPath: iconCandidate.path) ? iconCandidate : nil
         let dylibURL = dir.appendingPathComponent("code/game.dylib")
-        let fwDylib = Bundle.main.privateFrameworksURL?.appendingPathComponent("swgame_(m.title_id).dylib")
+        let fwDylib = Bundle.main.privateFrameworksURL?.appendingPathComponent("swgame_\(m.title_id).dylib")
         let hasDylib = fm.fileExists(atPath: dylibURL.path) || (fwDylib.map { fm.fileExists(atPath: $0.path) } ?? false)
         let hasRomFS = fm.fileExists(atPath: dir.appendingPathComponent("romfs.img").path)
             || fm.fileExists(atPath: dir.appendingPathComponent("romfs").path)
@@ -162,7 +162,7 @@ final class SwitchLibraryStore: ObservableObject {
            let upd = try? JSONDecoder().decode(SwitchUpdateManifest.self, from: data) {
             let target = Self.gamesRootURL.appendingPathComponent(upd.title_id, isDirectory: true)
             guard fm.fileExists(atPath: target.path) else {
-                statusBanner = "Base game (upd.title_id) is not installed yet. Import the base game first."
+                statusBanner = "Base game \(upd.title_id) is not installed yet. Import the base game first."
                 return
             }
             mergeDirectory(from: pickedURL, to: target, skipNames: ["update_manifest.json"])
@@ -175,7 +175,7 @@ final class SwitchLibraryStore: ObservableObject {
                     try? out.write(to: baseManifestURL)
                 }
             }
-            statusBanner = "Applied (upd.kind ?? "update") v(upd.version) to (upd.title_id). Saves & settings preserved."
+            let updKind = upd.kind ?? "update"; statusBanner = "Applied \(updKind) v\(upd.version) to \(upd.title_id). Saves & settings preserved."
             reload()
             return
         }
@@ -190,7 +190,7 @@ final class SwitchLibraryStore: ObservableObject {
         let target = Self.gamesRootURL.appendingPathComponent(man.title_id, isDirectory: true)
         try? fm.createDirectory(at: target, withIntermediateDirectories: true)
         mergeDirectory(from: pickedURL, to: target, skipNames: [])
-        statusBanner = "Imported (man.name) (Ver. (man.version ?? "1.0.0"))."
+        let ver = man.version ?? "1.0.0"; statusBanner = "Imported \(man.name) (Ver. \(ver))."
         reload()
     }
 
@@ -234,7 +234,7 @@ struct SwitchGamePrefs: Equatable {
 
     static func load(for titleID: String) -> SwitchGamePrefs {
         let d = UserDefaults.standard
-        let p = "sw.game.(titleID)."
+        let p = "sw.game.\(titleID)."
         var r = SwitchGamePrefs()
         if let v = d.string(forKey: p + "fpsTarget") { r.fpsTarget = v }
         if let v = d.string(forKey: p + "opMode") { r.opMode = v }
@@ -256,7 +256,7 @@ struct SwitchGamePrefs: Equatable {
 
     func save(for titleID: String) {
         let d = UserDefaults.standard
-        let p = "sw.game.(titleID)."
+        let p = "sw.game.\(titleID)."
         d.set(fpsTarget, forKey: p + "fpsTarget")
         d.set(opMode, forKey: p + "opMode")
         d.set(dockedRes, forKey: p + "dockedRes")
@@ -366,7 +366,7 @@ final class SwitchAmiiboStore: ObservableObject {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard Self.validateNTAG215(at: url) != nil else {
-            note = "(url.lastPathComponent) is not a valid NTAG215 amiibo .bin dump."
+            note = "\(url.lastPathComponent) is not a valid NTAG215 amiibo .bin dump."
             return
         }
         let fm = FileManager.default
@@ -375,10 +375,10 @@ final class SwitchAmiiboStore: ObservableObject {
         if fm.fileExists(atPath: dst.path) { try? fm.removeItem(at: dst) }
         do {
             try fm.copyItem(at: url, to: dst)
-            note = "Imported (url.lastPathComponent)."
+            note = "Imported \(url.lastPathComponent)."
             reload()
         } catch {
-            note = "Could not import (url.lastPathComponent): (error.localizedDescription)"
+            note = "Could not import \(url.lastPathComponent): \(error.localizedDescription)"
         }
     }
 
@@ -386,13 +386,13 @@ final class SwitchAmiiboStore: ObservableObject {
         let rc = sw_amiibo_scan(file.url.path)
         refreshActive()
         if rc == 1 {
-            note = "Tapped (file.displayName) onto the virtual NFC reader."
+            note = "Tapped \(file.displayName) onto the virtual NFC reader."
             return true
         } else if rc == -1 {
             note = "An amiibo is already active on the reader — remove it first."
             return false
         } else {
-            note = "Could not read (file.filename) as an NTAG215 amiibo."
+            note = "Could not read \(file.filename) as an NTAG215 amiibo."
             return false
         }
     }

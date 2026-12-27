@@ -18,7 +18,7 @@ public func dmShowLauncher(_ vcPtr: UnsafeMutableRawPointer, _ done: @escaping @
         if let jsonURL = base?.appendingPathComponent("launcher.json"),
            let data = try? Data(contentsOf: jsonURL),
            let file = try? JSONDecoder().decode(SettingsFile.self, from: data) {
-            gameMenuModel = LauncherModel(settings: file.settings, fixed: [], fromLaunch: [], ignoreSaved: false)
+            gameMenuModel = LauncherModel(file.settings)
         }
     }
 

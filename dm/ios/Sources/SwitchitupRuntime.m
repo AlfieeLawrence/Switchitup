@@ -32,9 +32,10 @@ void sw_set_game_suspended(int on) { atomic_store(&g_sw_suspended, on ? 1 : 0); 
 bool sw_game_is_suspended(void) { return atomic_load(&g_sw_suspended) != 0; }
 
 bool sw_is_universal_app(void) {
-    extern const struct mach_header_64 _mh_execute_header;
+    Dl_info info;
+    if (!dladdr((const void *)&sw_is_universal_app, &info) || !info.dli_fbase) return true;
     unsigned long sz = 0;
-    const void *p = getsectiondata(&_mh_execute_header, "__TEXT", "__dmmainx0", &sz);
+    const void *p = getsectiondata((const struct mach_header_64 *)info.dli_fbase, "__TEXT", "__dmmainx0", &sz);
     return (p == NULL || sz == 0);
 }
 

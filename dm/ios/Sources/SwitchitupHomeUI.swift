@@ -121,7 +121,7 @@ struct SwitchitupRootView: View {
             HStack(spacing: 10) {
                 Circle().fill(SwitchTheme.cyan).frame(width: 32, height: 32)
                     .overlay(Image(systemName: "person.fill").font(.system(size: 16)).foregroundStyle(.white))
-                Text("Alfie").font(.system(.headline, design: .rounded).weight(.semibold))
+                Text("Player").font(.system(.headline, design: .rounded).weight(.semibold))
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
             .background(SwitchTheme.surface, in: Capsule())
@@ -140,7 +140,7 @@ struct SwitchitupRootView: View {
             // Live RAM pill (updated on screen transitions — zero background polling during play)
             HStack(spacing: 8) {
                 Circle().fill(SwitchTheme.mint).frame(width: 9, height: 9)
-                Text("RAM (gb(memUsedBytes)) • Free (gb(memAvailBytes))")
+                Text("RAM \(gb(memUsedBytes)) • Free \(gb(memAvailBytes))")
                     .font(.system(.footnote, design: .rounded).weight(.semibold))
                     .lineLimit(1)
             }
@@ -203,7 +203,7 @@ struct SwitchitupRootView: View {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 24) {
-                        ForEach(Array(library.games.enumerated()), id: .element.id) { idx, pkg in
+                        ForEach(Array(library.games.enumerated()), id: \.offset) { idx, pkg in
                             let isFocused = (focusedDockIdx == -1 && focusedGameIdx == idx)
                             Button {
                                 focusedGameIdx = idx
@@ -213,7 +213,7 @@ struct SwitchitupRootView: View {
                                 gameTileCard(pkg: pkg, focused: isFocused)
                             }
                             .buttonStyle(.plain)
-                            .id("game_(idx)")
+                            .id("game_\(idx)")
                         }
 
                         // Import Game / Update tile
@@ -236,13 +236,13 @@ struct SwitchitupRootView: View {
                                 .stroke(importFocused ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: importFocused ? 5 : 1.5))
                         }
                         .buttonStyle(.plain)
-                        .id("game_(importIdx)")
+                        .id("game_\(importIdx)")
                     }
                     .padding(.horizontal, 44)
                     .padding(.vertical, 12)
                 }
                 .onChange(of: focusedGameIdx) { _, newIdx in
-                    withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("game_(newIdx)", anchor: .center) }
+                    withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("game_\(newIdx)", anchor: .center) }
                 }
             }
 
@@ -271,7 +271,7 @@ struct SwitchitupRootView: View {
                     .font(.system(.headline, design: .rounded).weight(.bold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                Text("Ver. (pkg.version)")
+                Text("Ver. \(pkg.version)")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.white.opacity(0.85))
             }
@@ -301,7 +301,7 @@ struct SwitchitupRootView: View {
 
     private var dockBar: some View {
         HStack(spacing: 22) {
-            ForEach(Array(dockItems.enumerated()), id: .offset) { idx, item in
+            ForEach(Array(dockItems.enumerated()), id: \.offset) { idx, item in
                 let isFocused = (focusedDockIdx == idx)
                 Button(action: item.action) {
                     VStack(spacing: 6) {
@@ -364,14 +364,14 @@ struct SwitchitupRootView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         Text(pkg.name)
                             .font(.system(.largeTitle, design: .rounded).weight(.bold))
-                        Text("(pkg.publisher)  •  Ver. (pkg.version)")
+                        Text("\(pkg.publisher)  •  Ver. \(pkg.version)")
                             .font(.callout).foregroundStyle(SwitchTheme.muted)
 
                         // Read-only active profile summary pills
                         HStack(spacing: 10) {
-                            summaryPill("(prefs.fpsTarget) fps", tint: SwitchTheme.cyanDeep, bg: SwitchTheme.cyan.opacity(0.15))
+                            summaryPill("\(prefs.fpsTarget) fps", tint: SwitchTheme.cyanDeep, bg: SwitchTheme.cyan.opacity(0.15))
                             summaryPill(prefs.opMode == "1" ? "Docked" : "Handheld", tint: SwitchTheme.ink, bg: SwitchTheme.surfaceAlt)
-                            summaryPill("(Int(round(prefs.renderScale * 100)))% Scale", tint: SwitchTheme.ink, bg: SwitchTheme.surfaceAlt)
+                            summaryPill("\(Int(round(prefs.renderScale * 100)))% Scale", tint: SwitchTheme.ink, bg: SwitchTheme.surfaceAlt)
                             summaryPill(prefs.ramLimitMB > 0 ? String(format: "RAM %.1f GB", Double(prefs.ramLimitMB) / 1024.0) : "RAM Auto",
                                         tint: Color(red: 0.02, green: 0.37, blue: 0.27), bg: SwitchTheme.mint.opacity(0.14))
                         }
@@ -406,7 +406,7 @@ struct SwitchitupRootView: View {
                             Circle().fill(SwitchTheme.purple).frame(width: 40, height: 40)
                                 .overlay(Image(systemName: "wave.3.right").foregroundStyle(.white))
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(amiibo.activeTagName.isEmpty ? (prefs.selectedAmiibo.isEmpty ? "No Amiibo Selected" : prefs.selectedAmiibo) : "On Reader: (amiibo.activeTagName)")
+                                Text(amiibo.activeTagName.isEmpty ? (prefs.selectedAmiibo.isEmpty ? "No Amiibo Selected" : prefs.selectedAmiibo) : "On Reader: \(amiibo.activeTagName)")
                                     .font(.subheadline.weight(.semibold))
                                 Text("Tap before launch or use the in-game radial wheel")
                                     .font(.caption).foregroundStyle(SwitchTheme.muted)
@@ -562,12 +562,12 @@ struct SwitchitupRootView: View {
                     ForEach(controllers.slots) { slot in
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 6) {
-                                ForEach(0..<4, id: .self) { dot in
+                                ForEach(0..<4, id: \.self) { dot in
                                     Circle()
                                         .fill(slot.connected && dot < slot.playerNumber ? SwitchTheme.mint : SwitchTheme.surfaceAlt)
                                         .frame(width: 8, height: 8)
                                 }
-                                Text("Player (slot.playerNumber)")
+                                Text("Player \(slot.playerNumber)")
                                     .font(.headline.weight(.bold))
                                     .padding(.leading, 6)
                             }
@@ -576,7 +576,7 @@ struct SwitchitupRootView: View {
                             Text(slot.connected ? "Connected • Bluetooth" : "Not Connected")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(slot.connected ? SwitchTheme.cyanDeep : SwitchTheme.muted)
-                            Text(slot.batteryPct.map { "Battery ($0)% • (slot.detail)" } ?? slot.detail)
+                            Text(slot.batteryPct.map { "Battery \($0)% • \(slot.detail)" } ?? slot.detail)
                                 .font(.caption).foregroundStyle(SwitchTheme.muted).lineLimit(2)
                         }
                         .padding(18)
@@ -598,7 +598,7 @@ struct SwitchitupRootView: View {
                 RoundedRectangle(cornerRadius: 4).fill(SwitchTheme.cyan).frame(width: 10, height: 22)
                 RoundedRectangle(cornerRadius: 4).fill(SwitchTheme.coral).frame(width: 10, height: 22)
                 let connCount = controllers.slots.filter { $0.connected }.count
-                Text(connCount == 0 ? "Touch Controls" : "(connCount) Controller(connCount == 1 ? "" : "s") Connected")
+                Text(connCount == 0 ? "Touch Controls" : "\(connCount) \(connCount == 1 ? "Controller" : "Controllers") Connected")
                     .font(.footnote.weight(.medium)).foregroundStyle(SwitchTheme.muted)
             }
             Spacer()
@@ -763,7 +763,7 @@ private struct SwitchSettingsPane: View {
                     VStack(alignment: .leading, spacing: 18) {
                         Text(selectedCategory.rawValue)
                             .font(.system(.title2, design: .rounded).weight(.bold))
-                        Text("Per-game settings for (selectedGameName)")
+                        Text("Per-game settings for \(selectedGameName)")
                             .font(.footnote).foregroundStyle(SwitchTheme.muted)
                         Divider()
 
@@ -853,7 +853,7 @@ private struct SwitchSettingsPane: View {
                 HStack {
                     Text("Render Scale").font(.headline)
                     Spacer()
-                    Text("(Int(round(prefs.renderScale * 100)))%").font(.headline.monospacedDigit()).foregroundStyle(SwitchTheme.cyanDeep)
+                    Text("\(Int(round(prefs.renderScale * 100)))%").font(.headline.monospacedDigit()).foregroundStyle(SwitchTheme.cyanDeep)
                 }
                 Slider(value: $prefs.renderScale, in: 0.50...1.00, step: 0.05)
                     .tint(SwitchTheme.cyan)
@@ -937,7 +937,7 @@ private struct SwitchSettingsPane: View {
             }
 
             if amiibo.files.isEmpty {
-                Text("No .bin files imported yet. Tap "Select .bin…" to choose your dumped amiibo files.")
+                Text("No .bin files imported yet. Tap 'Select .bin…' to choose your dumped amiibo files.")
                     .font(.subheadline).foregroundStyle(SwitchTheme.muted)
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -950,7 +950,7 @@ private struct SwitchSettingsPane: View {
                             .font(.title2).foregroundStyle(SwitchTheme.purple)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(f.displayName).font(.subheadline.weight(.bold))
-                            Text("UID (f.uidHex)").font(.caption.monospaced()).foregroundStyle(SwitchTheme.muted)
+                            Text("UID \(f.uidHex)").font(.caption.monospaced()).foregroundStyle(SwitchTheme.muted)
                         }
                         Spacer()
                         Button(isSelected ? "Selected" : "Use") {

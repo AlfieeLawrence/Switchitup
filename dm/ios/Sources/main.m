@@ -252,7 +252,7 @@ static int boot_env(void) {
     if ([fm fileExistsAtPath:pso]) setenv("DM_PSO_BUNDLE", pso.fileSystemRepresentation, 0);
     chdir(doc.fileSystemRepresentation);
     g_argv[0] = strdup("dmhost"); g_argv[1] = strdup(dm.fileSystemRepresentation); g_argc = 2;
-    dm_host_preload_start(g_argc, g_argv);   // Module tables / relocation / takeover run early in the background, in parallel with UIKit startup (and the launcher: the settings it sets are read when the game starts)
+    if (!sw_is_universal_app()) { dm_host_preload_start(g_argc, g_argv); }   // Module tables / relocation / takeover run early in the background, in parallel with UIKit startup (and the launcher: the settings it sets are read when the game starts)
     return 1;
 }
 
@@ -343,6 +343,7 @@ static void *boot_thread(void *p) {
     fprintf(stderr, "boot: dm_main returned %d\n", rc);
     return NULL;
 }
+void front_ios_boot(void);
 void front_ios_start_guest_thread(const char *mod_dir) {
     if (mod_dir && *mod_dir) {
         static char s_mod_dir[1024];

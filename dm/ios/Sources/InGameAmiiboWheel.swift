@@ -88,7 +88,7 @@ private struct InGameAmiiboRadialView: View {
                         .onTapGesture { tapSelected() }
 
                         // Radial slices around the ring
-                        ForEach(Array(visibleFiles.enumerated()), id: .element.id) { idx, file in
+                        ForEach(Array(visibleFiles.enumerated()), id: \.offset) { idx, file in
                             let angle = (Double(idx) / Double(max(visibleFiles.count, 1))) * 2.0 * .pi - .pi / 2.0
                             let radius: CGFloat = 152
                             let x = CGFloat(cos(angle)) * radius

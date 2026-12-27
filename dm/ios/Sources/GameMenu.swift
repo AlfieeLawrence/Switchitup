@@ -22,9 +22,7 @@ enum GameMenuText: Int, CaseIterable {
     }
 
     static func line(_ label: GameMenuText, in payload: String?) -> String {
-        let lines = (payload ?? "").replacingOccurrences(of: "\n", with: "
-").components(separatedBy: "
-")
+        let lines = (payload ?? "").replacingOccurrences(of: "\\n", with: "\n").components(separatedBy: "\n")
         guard label.rawValue < lines.count else { return label.english }
         let text = lines[label.rawValue].trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? label.english : text

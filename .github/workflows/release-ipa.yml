@@ -1,0 +1,87 @@
+name: Build & Release Switchitup IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0-phase1)"
+        required: true
+        default: "v0.1.0-phase1"
+      prerelease:
+        description: "Mark as prerelease"
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    steps:
+      - name: Checkout Switchitup
+        uses: actions/checkout@v4
+
+      - name: Check Xcode & install xcodegen
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos || true
+          brew install xcodegen
+
+      - name: Determine release version and tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+            PRE="${{ github.event.inputs.prerelease }}"
+          else
+            TAG="${{ github.ref_name }}"
+            PRE="false"
+          fi
+          VER="${TAG#v}"
+          VER="${VER%%-*}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
+
+      - name: Build universal Switchitup.ipa
+        run: |
+          mkdir -p dist
+          python3 scripts/build_switchitup_ipa.py \
+            --out dist/Switchitup.ipa \
+            --version "${{ steps.meta.outputs.version }}"
+
+      - name: Verify IPA contents and entitlements
+        run: |
+          ls -lh dist/Switchitup.ipa
+          unzip -l dist/Switchitup.ipa
+          rm -rf /tmp/ipa-verify && unzip -q dist/Switchitup.ipa -d /tmp/ipa-verify
+          codesign -d --entitlements - --xml /tmp/ipa-verify/Payload/Switchitup.app/DmIOS
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Switchitup-IPA
+          path: dist/Switchitup.ipa
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          PRE_FLAG=""
+          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+            PRE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/Switchitup.ipa --clobber
+          else
+            gh release create "$TAG" dist/Switchitup.ipa \
+              --title "Switchitup $TAG" \
+              --notes "Universal Switchitup iPadOS runtime IPA (unsigned, ad-hoc signed with increased-memory-limit entitlement). Contains no game data, keys, or Apple SDK files. Drop converted .swpkg game folders into Files > On My iPad > Switchitup > Games/<TitleID>/." \
+              $PRE_FLAG
+          fi
