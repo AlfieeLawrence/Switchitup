@@ -421,7 +421,8 @@ struct SwitchitupRootView: View {
 
     private var homeCarouselView: some View {
         ZStack(alignment: .bottom) {
-        VStack(spacing: 22) {
+        ScrollView(.vertical, showsIndicators: false) {
+        VStack(spacing: 16) {
             if let banner = library.statusBanner {
                 HStack {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(SwitchTheme.mint)
@@ -435,7 +436,8 @@ struct SwitchitupRootView: View {
                 .padding(.horizontal, 32)
             }
 
-            Spacer(minLength: 4)
+            // Keep the selected title and tiles near the top so the space under the header is used.
+            // The dock stays pinned to the bottom.
 
             // Focused title header
             HStack(spacing: 12) {
@@ -523,6 +525,8 @@ struct SwitchitupRootView: View {
             // Reserve room so the carousel does not sit under the dock pinned to the bottom.
             Color.clear.frame(height: 118)
         }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         // Pin the pill dock to the bottom of the home area, just above the footer.
         // A spacer under the dock previously shared leftover height and kept it higher.
         dockBar
