@@ -429,7 +429,7 @@ private final class GameSidebarView: UIView {
         let cur = dm_pad_scale()
         let i = opts.firstIndex(of: Int(cur)) ?? 1
         let n = opts[(i + dir + opts.count) % opts.count]
-        dm_pad_scale_set(n)
+        dm_pad_scale_set(Int32(n))
         rebuild()
     }
 
@@ -438,7 +438,7 @@ private final class GameSidebarView: UIView {
         let cur = dm_pad_opacity()
         let i = opts.firstIndex(of: Int(cur)) ?? 1
         let n = opts[(i + dir + opts.count) % opts.count]
-        dm_pad_opacity_set(n)
+        dm_pad_opacity_set(Int32(n))
         rebuild()
     }
 
