@@ -13,6 +13,7 @@ void *dm_game_menu(void);   // GameMenu.swift: a retained UIMenu, rebuilt each t
 void front_screenshot_take(void);
 void front_ios_metrics_refresh(void);   // front_ios.m: show or hide the optional RAM, CPU and thermal labels   // front_ios.m: clean async screenshot of the next presented frame → Photos (fallback: DM_ALBUM_DIR / Documents/album)
 void front_ios_quit(void);   // front_ios.m: clean in-game quit (delivers ExitRequest while the game holds the exit lock, flushes cloud saves, then shuts down)
+void front_ios_close_game(void);   // front_ios.m: clean in-game close (flushes saves/shaders and relaunches Switchitup home screen via FlekDeck when available)
 bool dm_pad_tap(void);   // DmGamepad.m: Tap mode (no controls, every touch to the game)
 bool dm_pad_tap_offered(void);   // Tap only in handheld mode
 void dm_pad_tap_set(bool on);   // releases every touch first, and is saved for the next start

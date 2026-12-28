@@ -195,6 +195,10 @@ void dm_host_shutdown(const char *why) {
     strlcpy(g_shutdown_reason, why ? why : "", sizeof g_shutdown_reason);
     pthread_mutex_unlock(&g_input_lock);
 }
+void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) {
+    (void)then; (void)arg;
+    dm_host_shutdown(why);
+}
 int save_sync_flush(int timeout_ms) {
     (void)timeout_ms;
     pthread_mutex_lock(&g_input_lock);

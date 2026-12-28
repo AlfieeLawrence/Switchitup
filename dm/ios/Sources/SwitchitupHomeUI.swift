@@ -268,6 +268,20 @@ struct SwitchitupRootView: View {
             pad.start()
             refreshMemoryOnce()
             shaderQueue.startPolling()
+            if activeSuspendedTitleID == nil {
+                var tidBuf = [CChar](repeating: 0, count: 64)
+                if sw_consume_pending_autolaunch_title_id(&tidBuf, tidBuf.count) != 0 {
+                    let targetID = String(cString: tidBuf)
+                    if let target = library.games.first(where: { $0.titleID == targetID }) {
+                        if let idx = library.games.firstIndex(where: { $0.id == target.id }) {
+                            focusedGameIdx = idx
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            requestPlayOrResume(target)
+                        }
+                    }
+                }
+            }
         }
         .onChange(of: themeMode) { _, newTheme in
             SwitchTheme.applyWindowTheme(newTheme)
@@ -670,11 +684,16 @@ struct SwitchitupRootView: View {
 
     private func closeSuspendedGame(_ pkg: SwitchGamePackage) {
         guard activeSuspendedTitleID == pkg.titleID else { return }
+        let canRelaunch = sw_can_relaunch_app()
         confirmTitle = "Close \(pkg.name)?"
-        confirmMessage = "Your saves and shader cache will be saved first. Because iPadOS cannot unload a running game's engine in-place, Switchitup will close cleanly — reopen it to start this or another game fresh."
-        confirmActionLabel = "Save & Close Switchitup"
+        confirmMessage = canRelaunch
+            ? "Saves and shader cache will be saved first, then Switchitup will restart cleanly back to the Home Menu so you can launch this or another game."
+            : "Your saves and shader cache will be saved first. Switchitup will close cleanly — reopen it to start this or another game fresh."
+        confirmActionLabel = canRelaunch ? "Close Software" : "Save & Close Switchitup"
         confirmDestructive = true
-        confirmOnAccept = { sw_shutdown_app() }
+        confirmOnAccept = {
+            if canRelaunch { sw_close_active_game() } else { sw_shutdown_app() }
+        }
         showConfirmDialog = true
     }
 
@@ -783,12 +802,21 @@ struct SwitchitupRootView: View {
             }
             showConfirmDialog = true
         case .closeSoftware:
+            let canRelaunch = sw_can_relaunch_app()
             confirmTitle = "Close \(pkg.name)?"
-            confirmMessage = "Your saves and shader cache will be saved first. Because iPadOS cannot unload a running game's engine in-place, Switchitup will close cleanly — reopen it to start this or another game fresh."
-            confirmActionLabel = "Save & Close Switchitup"
+            confirmMessage = canRelaunch
+                ? "Saves and shader cache will be saved first, then Switchitup will restart cleanly back to the Home Menu so you can launch this or another game."
+                : "Your saves and shader cache will be saved first. Switchitup will close cleanly — reopen it to start this or another game fresh."
+            confirmActionLabel = canRelaunch ? "Close Software" : "Save & Close Switchitup"
             confirmDestructive = true
             confirmOnAccept = {
-                if isSuspended { sw_shutdown_app() } else { front_ios_quit() }
+                if canRelaunch {
+                    sw_close_active_game()
+                } else if isSuspended {
+                    sw_shutdown_app()
+                } else {
+                    front_ios_quit()
+                }
             }
             showConfirmDialog = true
         }
@@ -1076,11 +1104,21 @@ struct SwitchitupRootView: View {
         }
         if let activeID = activeSuspendedTitleID, activeID != pkg.titleID {
             let activeName = library.games.first(where: { $0.titleID == activeID })?.name ?? activeID
+            let canRelaunch = sw_can_relaunch_app()
             confirmTitle = "Switch to \(pkg.name)?"
-            confirmMessage = "\(activeName) is currently suspended in memory. Save progress and close Switchitup so you can reopen it and launch \(pkg.name)?"
-            confirmActionLabel = "Save & Close Switchitup"
+            confirmMessage = canRelaunch
+                ? "\(activeName) is currently suspended in memory. Save progress, close \(activeName), and launch \(pkg.name)?"
+                : "\(activeName) is currently suspended in memory. Save progress and close Switchitup so you can reopen it and launch \(pkg.name)?"
+            confirmActionLabel = canRelaunch ? "Save & Switch Game" : "Save & Close Switchitup"
             confirmDestructive = true
-            confirmOnAccept = { sw_shutdown_app() }
+            confirmOnAccept = {
+                if canRelaunch {
+                    sw_set_pending_autolaunch_title_id(pkg.titleID)
+                    sw_close_active_game()
+                } else {
+                    sw_shutdown_app()
+                }
+            }
             showConfirmDialog = true
             return
         }

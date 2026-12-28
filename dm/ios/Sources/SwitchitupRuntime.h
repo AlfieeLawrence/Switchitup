@@ -96,6 +96,20 @@ void sw_set_saves_root(const char *path);
 // Cleanly flush saves and terminate Switchitup (works both from Home Menu and with a suspended game, including inside FlekDeck).
 void sw_shutdown_app(void);
 
+// Returns true when running inside FlekDeck / LiveContainer single-app mode where Switchitup
+// can cleanly flush saves, shut down the game runtime, and automatically relaunch back to the Home Screen.
+bool sw_can_relaunch_app(void);
+
+// Cleanly close the active (running or suspended) game: flush saves & shader cache, shut down the
+// host runtime, and automatically relaunch Switchitup back to the Home Screen when supported
+// (falling back to a clean app exit otherwise).
+void sw_close_active_game(void);
+
+// One-shot auto-launch intent across a clean self-restart (used when switching from a suspended game
+// directly to another title). Passing NULL or "" clears any pending intent.
+void sw_set_pending_autolaunch_title_id(const char *title_id);
+int sw_consume_pending_autolaunch_title_id(char *out, size_t cap);
+
 // Per-controller button remapping & stick inversion profile reload (DmGamepad.m).
 void sw_pad_profile_reload(void);
 

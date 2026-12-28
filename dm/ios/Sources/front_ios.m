@@ -1265,16 +1265,178 @@ void front_screenshot_take(void) {
 // deliver AppletMessage 4 (ExitRequest) and wait up to Horizon's 15 s timeout for LeaveExitRequestHandlingSection so
 // buffered saves are written and committed (The Wolf Among Us Remastered, GitHub issue #4317; KINGDOM HEARTS II FINAL MIX, #4008).
 // Then flush any newly committed cloud saves and run dm_host_shutdown() for a clean pipeline archive, session event and exit.
+// ---- FlekDeck / LiveContainer supported guest self-restart ----
+// In single-app mode inside FlekDeck / LiveContainer, LCSharedUtils is loaded in-process and exposes
+// +[LCSharedUtils launchToGuestAppWithURL:], which writes selected/selectedContainer and uses
+// LSApplicationWorkspace to cold-relaunch FlekDeck straight back into Switchitup's Home Screen as this
+// process exits. In multitask window mode (NSUserDefaults.isLiveProcess == YES), lcMainBundle is the
+// LiveProcess .appex extension rather than the host app, so we fall back to a clean exit.
+static NSString *sw_autolaunch_marker_path(void) {
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *dir = docs.firstObject;
+    return dir.length ? [dir stringByAppendingPathComponent:@".sw_autolaunch.txt"] : nil;
+}
+
+void sw_set_pending_autolaunch_title_id(const char *title_id) {
+    NSString *path = sw_autolaunch_marker_path();
+    if (!path) return;
+    if (!title_id || !title_id[0]) {
+        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+        return;
+    }
+    NSString *body = [NSString stringWithFormat:@"%s\n%.0f\n", title_id, [NSDate date].timeIntervalSince1970];
+    [body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+int sw_consume_pending_autolaunch_title_id(char *out, size_t cap) {
+    if (out && cap) out[0] = '\0';
+    NSString *path = sw_autolaunch_marker_path();
+    if (!path || ![NSFileManager.defaultManager fileExistsAtPath:path]) return 0;
+    NSString *body = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    // Always remove immediately so a failed launch can never loop.
+    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    if (!body.length) return 0;
+    NSArray<NSString *> *lines = [body componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
+    if (lines.count < 2) return 0;
+    NSString *tid = [lines[0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    double ts = [lines[1] doubleValue];
+    double age = [NSDate date].timeIntervalSince1970 - ts;
+    if (!tid.length || age < -5.0 || age > 25.0) return 0;
+    if (out && cap) strlcpy(out, tid.UTF8String, cap);
+    return 1;
+}
+
+static NSURL *sw_flekdeck_relaunch_url(NSString **outBundleName, NSString **outContainerName) {
+    Class lcShared = NSClassFromString(@"LCSharedUtils");
+    if (!lcShared) return nil;
+    SEL launchURLSel = NSSelectorFromString(@"launchToGuestAppWithURL:");
+    SEL findBundleSel = NSSelectorFromString(@"findBundleWithBundleId:isSharedAppOut:");
+    if (![lcShared respondsToSelector:launchURLSel] || ![lcShared respondsToSelector:findBundleSel]) return nil;
+
+    // Multitask LiveProcess windows cannot self-relaunch via LSApplicationWorkspace (lcMainBundle is .appex).
+    SEL isLiveSel = NSSelectorFromString(@"isLiveProcess");
+    if ([NSUserDefaults respondsToSelector:isLiveSel]) {
+        bool (*isLiveFn)(id, SEL) = (bool (*)(id, SEL))[NSUserDefaults methodForSelector:isLiveSel];
+        if (isLiveFn(NSUserDefaults.class, isLiveSel)) return nil;
+    }
+
+    SEL mainBundleSel = NSSelectorFromString(@"lcMainBundle");
+    if (![NSUserDefaults respondsToSelector:mainBundleSel]) return nil;
+    NSBundle *(*mainBundleFn)(id, SEL) = (NSBundle *(*)(id, SEL))[NSUserDefaults methodForSelector:mainBundleSel];
+    NSBundle *hostBundle = mainBundleFn(NSUserDefaults.class, mainBundleSel);
+    if (!hostBundle.bundleIdentifier.length) return nil;
+
+    NSString *bundleName = NSBundle.mainBundle.bundlePath.lastPathComponent;
+    if (!bundleName.length) return nil;
+
+    bool isShared = false;
+    NSBundle *(*findBundleFn)(id, SEL, NSString *, bool *) =
+        (NSBundle *(*)(id, SEL, NSString *, bool *))[lcShared methodForSelector:findBundleSel];
+    if (!findBundleFn(lcShared, findBundleSel, bundleName, &isShared)) return nil;
+
+    NSString *containerName = nil;
+    const char *homeEnv = getenv("HOME");
+    if (homeEnv && homeEnv[0]) {
+        NSString *homePath = @(homeEnv);
+        if ([[homePath stringByDeletingLastPathComponent].lastPathComponent isEqualToString:@"Application"]) {
+            containerName = homePath.lastPathComponent;
+        }
+    }
+    if (!containerName.length) {
+        SEL guestInfoSel = NSSelectorFromString(@"guestAppInfo");
+        if ([NSUserDefaults respondsToSelector:guestInfoSel]) {
+            NSDictionary *(*guestInfoFn)(id, SEL) = (NSDictionary *(*)(id, SEL))[NSUserDefaults methodForSelector:guestInfoSel];
+            NSDictionary *info = guestInfoFn(NSUserDefaults.class, guestInfoSel);
+            id uuid = info[@"LCDataUUID"];
+            if ([uuid isKindOfClass:NSString.class] && [uuid length] > 0) containerName = uuid;
+        }
+    }
+
+    NSString *scheme = @"flekdeck";
+    SEL schemeSel = NSSelectorFromString(@"lcAppUrlScheme");
+    if ([NSUserDefaults respondsToSelector:schemeSel]) {
+        NSString *(*schemeFn)(id, SEL) = (NSString *(*)(id, SEL))[NSUserDefaults methodForSelector:schemeSel];
+        NSString *resolved = schemeFn(NSUserDefaults.class, schemeSel);
+        if (resolved.length) scheme = resolved;
+    }
+
+    NSURLComponents *comps = [NSURLComponents new];
+    comps.scheme = scheme;
+    comps.host = @"livecontainer-launch";
+    NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray arrayWithObject:
+        [NSURLQueryItem queryItemWithName:@"bundle-name" value:bundleName]];
+    if (containerName.length) {
+        [items addObject:[NSURLQueryItem queryItemWithName:@"container-folder-name" value:containerName]];
+    }
+    comps.queryItems = items;
+    if (!comps.URL) return nil;
+    if (outBundleName) *outBundleName = bundleName;
+    if (outContainerName) *outContainerName = containerName;
+    return comps.URL;
+}
+
+bool sw_can_relaunch_app(void) {
+    return sw_flekdeck_relaunch_url(NULL, NULL) != nil;
+}
+
+static void sw_relaunch_then_exit(void *arg) {
+    (void)arg;
+    [NSUserDefaults.standardUserDefaults synchronize];
+    NSString *bundleName = nil;
+    NSString *containerName = nil;
+    NSURL *url = sw_flekdeck_relaunch_url(&bundleName, &containerName);
+    if (!url) {
+        sw_set_pending_autolaunch_title_id(NULL);
+        return;
+    }
+    __block BOOL launched = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // Persist selected/selectedContainer via cfprefsd before LSApplicationWorkspace sends SIGKILL.
+        SEL lcDefaultsSel = NSSelectorFromString(@"lcUserDefaults");
+        if ([NSUserDefaults respondsToSelector:lcDefaultsSel]) {
+            NSUserDefaults *(*defaultsFn)(id, SEL) = (NSUserDefaults *(*)(id, SEL))[NSUserDefaults methodForSelector:lcDefaultsSel];
+            NSUserDefaults *lcDefaults = defaultsFn(NSUserDefaults.class, lcDefaultsSel);
+            if (lcDefaults && bundleName.length) {
+                [lcDefaults setObject:bundleName forKey:@"selected"];
+                if (containerName.length) [lcDefaults setObject:containerName forKey:@"selectedContainer"];
+                [lcDefaults synchronize];
+            }
+        }
+        Class lcShared = NSClassFromString(@"LCSharedUtils");
+        SEL launchURLSel = NSSelectorFromString(@"launchToGuestAppWithURL:");
+        if (lcShared && [lcShared respondsToSelector:launchURLSel]) {
+            BOOL (*launchFn)(id, SEL, NSURL *) = (BOOL (*)(id, SEL, NSURL *))[lcShared methodForSelector:launchURLSel];
+            launched = launchFn(lcShared, launchURLSel, url);
+        }
+        LOG("front end: FlekDeck relaunch requested (%s) -> %d", url.absoluteString.UTF8String, (int)launched);
+        dispatch_semaphore_signal(sem);
+    });
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500ull * NSEC_PER_MSEC)));
+    if (launched) {
+        // Give LSApplicationWorkspace's async completionHandler time to cold-relaunch FlekDeck and SIGKILL us.
+        for (int i = 0; i < 60; i++) usleep(50 * 1000);
+        LOG("front end: FlekDeck relaunch timed out waiting for SpringBoard; exiting cleanly");
+    }
+    sw_set_pending_autolaunch_title_id(NULL);
+}
+
 static _Atomic int g_quit_started;
 static _Atomic int g_quit_finishing;
+static _Atomic int g_quit_relaunch;
 static _Atomic uint64_t g_quit_gen;
 static _Atomic uint64_t g_quit_timeout_ns = 15ull * NSEC_PER_SEC;
 static void ios_quit_finish(uint64_t gen) {
     if (atomic_load(&g_quit_gen) != gen || atomic_exchange(&g_quit_finishing, 1)) return;
+    int do_relaunch = atomic_load(&g_quit_relaunch);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (!save_sync_flush(5000))
             LOG("front end: the save did not reach the cloud before quitting; it goes at the next start");
-        dm_host_shutdown("in-game quit");
+        if (do_relaunch) {
+            dm_host_shutdown_then("close software", sw_relaunch_then_exit, NULL);
+        } else {
+            dm_host_shutdown("in-game quit");
+        }
     });
 }
 // Called on the guest thread from LeaveExitRequestHandlingSection once depth returns to 0 after message 4.
@@ -1288,20 +1450,22 @@ void front_ios_quit_reset_for_test(uint64_t timeout_ns) {
     atomic_fetch_add(&g_quit_gen, 1);
     atomic_store(&g_quit_started, 0);
     atomic_store(&g_quit_finishing, 0);
+    atomic_store(&g_quit_relaunch, 0);
     atomic_store(&g_quit_timeout_ns, timeout_ns ? timeout_ns : 15ull * NSEC_PER_SEC);
 }
-void front_ios_quit(void) {
-    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_ios_quit(); }); return; }
+static void front_ios_quit_impl(bool relaunch) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_ios_quit_impl(relaunch); }); return; }
     if (!g_layer) return;
     if (atomic_exchange(&g_quit_started, 1)) return;
+    atomic_store(&g_quit_relaunch, (relaunch && sw_can_relaunch_app()) ? 1 : 0);
     uint64_t gen = atomic_load(&g_quit_gen);
     dm_gamepad_reset();
     if (!dm_oe_request_exit(ios_quit_after_unlock)) {
-        status_toast(@"Quitting…", @"rectangle.portrait.and.arrow.right", 0, 0);
+        status_toast(relaunch ? @"Closing software…" : @"Quitting…", @"rectangle.portrait.and.arrow.right", 0, 0);
         ios_quit_finish(gen);
         return;
     }
-    status_toast(@"Saving and quitting…", @"rectangle.portrait.and.arrow.right", 0, 0);
+    status_toast(relaunch ? @"Saving and closing software…" : @"Saving and quitting…", @"rectangle.portrait.and.arrow.right", 0, 0);
     uint64_t wait_ns = atomic_load(&g_quit_timeout_ns);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ns),
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1311,12 +1475,41 @@ void front_ios_quit(void) {
         ios_quit_finish(gen);
     });
 }
+void front_ios_quit(void) {
+    front_ios_quit_impl(false);
+}
+void front_ios_close_game(void) {
+    front_ios_quit_impl(true);
+}
+
+// Cleanly close the active (running or suspended) game and automatically return to the Switchitup
+// Home Screen via FlekDeck self-restart when available (falling back to a clean exit otherwise).
+void sw_close_active_game(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ sw_close_active_game(); }); return; }
+    [NSUserDefaults.standardUserDefaults synchronize];
+    if (!g_layer) return;
+    if (!sw_game_is_suspended()) {
+        front_ios_close_game();
+        return;
+    }
+    bool relaunch = sw_can_relaunch_app();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        save_sync_flush(3000);
+        if (relaunch) {
+            dm_host_shutdown_then("close suspended software", sw_relaunch_then_exit, NULL);
+        } else {
+            dm_host_shutdown("close suspended software");
+        }
+        _exit(0);
+    });
+}
 
 // Cleanly flush saves and terminate Switchitup, working from both Home Menu (no game loaded)
 // and while a game is suspended or running (including inside FlekDeck / LiveContainer).
 void sw_shutdown_app(void) {
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ sw_shutdown_app(); }); return; }
     [NSUserDefaults.standardUserDefaults synchronize];
+    sw_set_pending_autolaunch_title_id(NULL);
     if (g_layer && !sw_game_is_suspended()) {
         front_ios_quit();
         return;

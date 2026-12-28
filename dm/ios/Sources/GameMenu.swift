@@ -534,16 +534,21 @@ private final class GameSidebarView: UIView {
 
     private func buildConfirmClose() {
         title.text = "Close Software"
+        let canRelaunch = sw_can_relaunch_app()
         rows.append(SidebarRow(
-            title: "Saves and shader cache will be saved first. Because iPadOS cannot unload a running game's engine in-place, Switchitup will close cleanly — reopen it to start this or another game fresh.",
+            title: canRelaunch
+                ? "Saves and shader cache will be saved first, then Switchitup will restart cleanly back to the Home Menu so you can launch this or another game."
+                : "Saves and shader cache will be saved first. Switchitup will close cleanly — reopen it to start this or another game fresh.",
             symbol: "",
             kind: .info
         ))
         rows.append(SidebarRow(title: "Return to Home Menu (Keep Suspended)", symbol: "house", kind: .action, activate: {
             GameSidebarController.shared.closeThen { front_ios_return_to_menu() }
         }))
-        rows.append(SidebarRow(title: "Save & Close Switchitup", symbol: "power", kind: .action, destructive: true, activate: {
-            GameSidebarController.shared.closeThen { front_ios_quit() }
+        rows.append(SidebarRow(title: canRelaunch ? "Close Software" : "Save & Close Switchitup", symbol: "power", kind: .action, destructive: true, activate: {
+            GameSidebarController.shared.closeThen {
+                if canRelaunch { front_ios_close_game() } else { front_ios_quit() }
+            }
         }))
         rows.append(SidebarRow(title: "Cancel", symbol: "arrow.uturn.backward", kind: .action, activate: { [weak self] in
             self?.back()
