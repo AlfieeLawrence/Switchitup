@@ -5099,9 +5099,25 @@ def _main(args, cleanup):
         programs_file.write_text(f'0\tDM_ROMFS={parent_romfs}\n', encoding='utf-8')
         env['DM_PROGRAMS'] = str(programs_file)
     dump_under, dump_sibs = fam.get('under'), fam.get('sibling_romfs')
+    def saved_romfs_bytes(ver):
+        # Use a saved image only when it is a finished RomFS image. A partial .part is used only if verified complete.
+        import romfs_image
+        for name in ('RomFS.img', 'RomFS.img.part'):
+            saved = ex / ver / name
+            try:
+                if saved.is_file() and romfs_image.complete_image_entries(saved) is not None:
+                    return saved.stat().st_size
+            except OSError:
+                pass
+        return None
+    def dump_romfs_size(ver, src):
+        saved = saved_romfs_bytes(ver)
+        if saved is not None:
+            say(f'{ver}: using saved RomFS image ({saved / 2**30:.2f} GB), skipping dump folder scan')
+            return saved
+        return (pack_dump.layered_size(dump_under, src / 'romfs') if dump_under is not None else tree_size(src / 'romfs')[1]) + sum(tree_size(d)[1] for d in (dump_sibs or {}).values())
     romfs_sizes = ({} if existing else {ver: pack_nup.romfs_bytes(fam['nup'], u or b, b) for ver, (b, u) in picks.items()} if nup else
-                   {ver: (pack_dump.layered_size(dump_under, (u or b) / 'romfs') if dump_under is not None else tree_size((u or b) / 'romfs')[1])
-                    + sum(tree_size(d)[1] for d in (dump_sibs or {}).values()) for ver, (b, u) in picks.items()} if dump else {})
+                   {ver: dump_romfs_size(ver, u or b) for ver, (b, u) in picks.items()} if dump else {})
     gb = (0 if existing else sum(romfs_sizes.values()) if (nup or dump) else extract_bytes(picks, False)) / 2**30 + 6   # every merged image is complete, including on APFS; shader cache + slack
     if free_gb(work) < gb and not all((ex / v).exists() for v in versions): raise BuildError(f'less than {gb:.0f} GB free on the volume of {work}')
     heapck = provisional and HEAP_CHECK and not args.no_heap_check and not heap_checked(g)   # the heap check, when the game needs one (once per provisional profile: it stamps the profile)

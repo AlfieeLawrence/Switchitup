@@ -187,8 +187,53 @@ def _add_entry(image, parent, name, data):
         out.seek(0); out.write(HEAD.pack(MAGIC, end + len(data), len(index), image.count + 1))
 
 
+def complete_image_entries(path):
+    """Entry count if path is a finished DMROMFS1 image, else None.
+    A file still being written has a zero header. The header must name an index that ends at EOF,
+    and every file entry must lie inside the data before that index."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, 'rb') as f:
+            header = f.read(HEAD.size)
+            if len(header) < HEAD.size:
+                return None
+            magic, ioff, isz, n = HEAD.unpack(header)
+            if magic != MAGIC or n <= 0 or ioff < HEAD.size or isz < n * ENT.size or ioff + isz != size:
+                return None
+            f.seek(ioff)
+            raw = f.read(isz)
+        if len(raw) != isz:
+            return None
+        pool_start = n * ENT.size
+        pool = raw[pool_start:]
+        for k in range(n):
+            a, b, no, nl, kind, _flags = ENT.unpack_from(raw, k * ENT.size)
+            if kind not in (0, 1) or no + nl > len(pool):
+                return None
+            if kind == 1 and (a < HEAD.size or a + b > ioff):
+                return None
+            if kind == 0 and (a > n or a + b > n):
+                return None
+        return n
+    except (OSError, struct.error):
+        return None
+
+
 def pack(src, dst, reuse=False):
     src, dst = os.fspath(src), os.fspath(dst)
+    part = dst + '.part'
+    # A finished image left as .part, after the post-pack source check was interrupted, can be published
+    # without walking the dump folder again. An unfinished .part has a zero header and is not reused.
+    if reuse and not os.path.exists(dst):
+        n = complete_image_entries(part)
+        if n is not None:
+            os.replace(part, dst)
+            return n
+    # A finished image with no reuse stamp must not be rebuilt by walking the dump folder again.
+    if reuse and os.path.exists(dst) and not os.path.exists(dst + '.inputs.json'):
+        n = complete_image_entries(dst)
+        if n is not None:
+            return n
     ents = entries(src)
     digest = source_digest(src, ents)
     if reuse and reusable(dst, digest): return len(ents)

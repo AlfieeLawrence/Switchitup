@@ -25,5 +25,6 @@ dm/games/*/cb_extent.tsv
 /game/
 
 dm/gfx/tools/dmsh_xlate_bin/
-dm/gfx/tools/spirv_cross_bin/
+dm/gfx/tools/spirv_cross_bin/*
+!dm/gfx/tools/spirv_cross_bin/build.sh
 dm/tools/nx_extract_bin/

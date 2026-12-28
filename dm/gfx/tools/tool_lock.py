@@ -39,13 +39,28 @@ def xlate_embedded():
 def no_run_message(embedded): return f'the translator {embedded}: {os.path.join(XLATE_DIR, "dmsh_xlate")} is the committed native executable (dm/tools/native_tools.sh builds it); check out the repository again if it is missing or damaged'
 
 PIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'spirv_cross_bin/build.sh')
+
+def spirv_pin():
+    """Pinned SPIRV-Cross commit. spirv_cross_bin/build.sh may be absent from a clone or the panel WSL copy."""
+    candidates = [Path(PIN)]
+    root = Path(os.environ.get('GAMESTOPAD_HOST_DIR') or Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'gamestopad')
+    candidates.append(root / 'spirv-cross.version')
+    for candidate in candidates:
+        try:
+            found = re.search(r'\b[0-9a-f]{40}\b', candidate.read_text(encoding='utf-8'))
+        except OSError:
+            continue
+        if found:
+            return found
+    return re.search(r'\b[0-9a-f]{40}\b', '41c2648c7d1d45b9c97922af2f6ad75e26802c29')
+
 def foreign_tools(want, now):
     """The translator and SPIRV-Cross of another host (Linux: dm/tools/linux_host/setup.sh, docs/windows.md) cannot have the hashes of the Mac executables the lock records. They are the locked
     tools when they were built from the same sources: the translator by the digest it embeds (checked as on a Mac), SPIRV-Cross by the pinned commit it names"""
     out = {}
     if now['dmsh_xlate'] not in ('missing', want.get('dmsh_xlate')) and now['xlate_source'] == want.get('xlate_source'): out['dmsh_xlate'] = want.get('dmsh_xlate')
     if now['spirv-cross'] not in ('missing', want.get('spirv-cross')):
-        pin = re.search(r'\b[0-9a-f]{40}\b', Path(PIN).read_text(encoding='utf-8'))
+        pin = spirv_pin()
         r = subprocess.run([shutil.which(SPIRV_CROSS) or SPIRV_CROSS, '--revision'], capture_output=True, text=True, errors='replace')
         got = re.search(r'Git commit: ([0-9a-f]{7,40})', r.stdout + r.stderr)
         if pin and got and pin[0].startswith(got[1]): out['spirv-cross'] = want.get('spirv-cross')

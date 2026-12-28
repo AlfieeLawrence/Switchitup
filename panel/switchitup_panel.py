@@ -270,7 +270,7 @@ print(json.dumps(out))
 """
     if sys.platform == "win32":
         wsl_repo = win_to_wsl(str(REPO))
-        rc, out, _ = run_cmd(["wsl", "-d", "Ubuntu-24.04", "--", "python3", "-c", probe, wsl_repo], timeout=12)
+        rc, out, _ = run_cmd(wsl_python_prefix() + ["-c", probe, wsl_repo], timeout=12)
     else:
         rc, out, _ = run_cmd([sys.executable, "-c", probe, str(REPO)], timeout=12)
     if rc == 0 and out:
@@ -287,7 +287,7 @@ def inspect_input(path: str) -> dict:
     if not path:
         return {"ok": False, "error": "no path"}
     if sys.platform == "win32":
-        cmd = ["wsl", "-d", "Ubuntu-24.04", "--", "python3", f"{win_to_wsl(str(REPO))}/scripts/convert_swpkg.py", "--inspect", "--input", win_to_wsl(path)]
+        cmd = wsl_python_prefix() + [f"{win_to_wsl(str(REPO))}/scripts/convert_swpkg.py", "--inspect", "--input", win_to_wsl(path)]
     else:
         cmd = [sys.executable, str(REPO / "scripts/convert_swpkg.py"), "--inspect", "--input", path]
     rc, out, err = run_cmd(cmd, timeout=60)
@@ -439,6 +439,12 @@ def choose_source(payload: dict) -> tuple[str, str]:
 
 
 
+
+def wsl_python_prefix() -> list[str]:
+    """WSL Python that has the gamestopad toolchain packages, including Pillow."""
+    return ["wsl", "-d", WSL_DISTRO, "--", "bash", "-lc", 'py="$HOME/.local/share/gamestopad/venv/bin/python3"; if [ ! -x "$py" ]; then py=python3; fi; exec "$py" "$@"', "switchitup-python"]
+
+
 def wsl_linux_repo(append=None) -> str:
     """A copy of this checkout on the WSL filesystem, where Git symlinks are real.
 
@@ -465,6 +471,20 @@ if [ ! -L "$SW_PANEL_DEST/dm/tools/linux_host/bin/xcrun" ]; then
 fi
 if [ ! -L "$SW_PANEL_DEST/dm/tools/linux_host/bin/xcrun" ]; then
   echo "toolchain links are still not symlinks in $SW_PANEL_DEST" >&2
+  exit 1
+fi
+# spirv_cross_bin/ is gitignored, so a fresh WSL copy does not contain build.sh, which the shader tool check reads.
+pin="$SW_PANEL_DEST/dm/gfx/tools/spirv_cross_bin/build.sh"
+if [ ! -f "$pin" ]; then
+  mkdir -p "$SW_PANEL_DEST/dm/gfx/tools/spirv_cross_bin"
+  if [ -f "$SW_PANEL_SRC/dm/gfx/tools/spirv_cross_bin/build.sh" ]; then
+    cp -a "$SW_PANEL_SRC/dm/gfx/tools/spirv_cross_bin/." "$SW_PANEL_DEST/dm/gfx/tools/spirv_cross_bin/"
+  elif [ -f "$HOME/gamestopad/dm/gfx/tools/spirv_cross_bin/build.sh" ]; then
+    cp -a "$HOME/gamestopad/dm/gfx/tools/spirv_cross_bin/." "$SW_PANEL_DEST/dm/gfx/tools/spirv_cross_bin/"
+  fi
+fi
+if [ ! -f "$pin" ]; then
+  echo "spirv_cross_bin/build.sh is missing; shader conversion needs the pinned SPIRV-Cross build script" >&2
   exit 1
 fi
 printf '%s\n' "$SW_PANEL_DEST"
@@ -506,7 +526,7 @@ def run_convert_job(payload: dict) -> str:
         if sys.platform == "win32":
             wsl_repo = wsl_linux_repo(append)
             wsl_out = win_to_wsl(str(PKG_DIR))
-            prefix = ["wsl", "-d", "Ubuntu-24.04", "--", "python3"]
+            prefix = wsl_python_prefix()
             conv = win_to_wsl
         else:
             wsl_repo = str(REPO)
@@ -1076,7 +1096,7 @@ def run_build_ipa_job(payload: dict) -> str:
         if sys.platform == "win32":
             wsl_repo = wsl_linux_repo(append)
             wsl_out = win_to_wsl(str(out_ipa))
-            cmd = ["wsl", "-d", "Ubuntu-24.04", "--", "python3", f"{wsl_repo}/scripts/build_switchitup_ipa.py", "--out", wsl_out]
+            cmd = wsl_python_prefix() + [f"{wsl_repo}/scripts/build_switchitup_ipa.py", "--out", wsl_out]
         else:
             cmd = [sys.executable, str(REPO / "scripts/build_switchitup_ipa.py"), "--out", str(out_ipa)]
         rc = stream_proc(cmd, append)
