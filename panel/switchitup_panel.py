@@ -430,6 +430,49 @@ def choose_source(payload: dict) -> tuple[str, str]:
     return "", ""
 
 
+
+def wsl_linux_repo(append=None) -> str:
+    """A copy of this checkout on the WSL filesystem, where Git symlinks are real.
+
+    The Windows checkout stores dm/tools/linux_host/bin/* as text files containing
+    ../tool.sh, so running the converter from /mnt/c fails with Exec format error: xcrun.
+    The copy lives in ~/switchitup-panel-repo and is updated to this checkout's commit.
+    """
+    src = win_to_wsl(str(REPO))
+    home = wsl_home() or "/home/alfie"
+    dest = home.rstrip("/") + "/switchitup-panel-repo"
+    script = r"""
+set -e
+src="$1"
+dest="$2"
+if [ ! -d "$dest/.git" ]; then
+  rm -rf "$dest"
+  git clone --no-hardlinks "$src" "$dest"
+fi
+git -C "$dest" -c core.symlinks=true fetch --update-head-ok "$src" HEAD
+git -C "$dest" -c core.symlinks=true checkout --detach --force FETCH_HEAD
+git -C "$dest" -c core.symlinks=true reset --hard FETCH_HEAD
+if [ ! -L "$dest/dm/tools/linux_host/bin/xcrun" ]; then
+  git -C "$dest" config core.symlinks true
+  rm -f "$dest/dm/tools/linux_host/bin/"*
+  git -C "$dest" checkout -- dm/tools/linux_host/bin
+fi
+if [ ! -L "$dest/dm/tools/linux_host/bin/xcrun" ]; then
+  echo "toolchain links are still not symlinks in $dest" >&2
+  exit 1
+fi
+printf '%s\n' "$dest"
+"""
+    rc, out, err = run_cmd(["wsl", "-d", WSL_DISTRO, "--", "bash", "-c", script, "sync", src, dest], timeout=180)
+    lines = [ln.strip() for ln in out.replace("\x00", "").splitlines() if ln.strip()]
+    if rc != 0 or not lines or not lines[-1].startswith("/"):
+        detail = (err or out or "could not prepare the WSL copy").strip()
+        raise RuntimeError("Could not prepare the Linux build copy: " + detail.splitlines()[-1])
+    if append:
+        append("Using Linux build copy " + lines[-1])
+    return lines[-1]
+
+
 def run_convert_job(payload: dict) -> str:
     title_id = (payload.get("title_id") or "").strip().upper()
     name = (payload.get("name") or "").strip()
@@ -451,7 +494,7 @@ def run_convert_job(payload: dict) -> str:
             append("ERROR: choose a game file, a folder, or a cached build first.")
             return False
         if sys.platform == "win32":
-            wsl_repo = win_to_wsl(str(REPO))
+            wsl_repo = wsl_linux_repo(append)
             wsl_out = win_to_wsl(str(PKG_DIR))
             prefix = ["wsl", "-d", "Ubuntu-24.04", "--", "python3"]
             conv = win_to_wsl
@@ -1002,7 +1045,7 @@ def run_build_ipa_job(payload: dict) -> str:
     def work(append) -> bool:
         out_ipa = OUT_DIR / "Switchitup.ipa"
         if sys.platform == "win32":
-            wsl_repo = win_to_wsl(str(REPO))
+            wsl_repo = wsl_linux_repo(append)
             wsl_out = win_to_wsl(str(out_ipa))
             cmd = ["wsl", "-d", "Ubuntu-24.04", "--", "python3", f"{wsl_repo}/scripts/build_switchitup_ipa.py", "--out", wsl_out]
         else:
