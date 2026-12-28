@@ -1027,39 +1027,28 @@ static void front_ios_present_alert(bool reset_pad, UIAlertController *(^build)(
     });
 }
 
-// The account applet offers only choices allowed by the host. Native actions keep
-// the choice with the player, including creation, skip and cancellation.
+extern void sw_present_in_game_user_selector(uint32_t eligible, uint32_t opened,
+                                             int allow_create, int allow_skip,
+                                             void *ctx, void (*done)(void *, int));
+typedef struct { dispatch_semaphore_t sem; int result; } sw_user_select_wait;
+static void sw_user_select_done(void *ctx, int result) {
+    sw_user_select_wait *wait = ctx;
+    wait->result = result;
+    dispatch_semaphore_signal(wait->sem);
+}
+
+// The host supplies the eligible accounts and whether the game permits skipping.
 int front_user_select(const front_user *users, int count, int allow_create, int allow_skip) {
     if (!g_layer) return FRONT_USER_CANCEL;
-    __block int result = FRONT_USER_CANCEL;
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    front_ios_present_alert(true, ^UIAlertController *{
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Choose a user" message:@"Choose who will play. Each user keeps separate progress." preferredStyle:UIAlertControllerStyleAlert];
-        for (int i = 0; i < count; i++) {
-            int slot = users[i].slot;
-            // %s reads the C string in the system encoding, not UTF-8: a Japanese nickname came out garbled. Truncated mid-character (nil), the name shows empty
-            NSString *name = [NSString stringWithUTF8String:users[i].nickname] ?: @"";
-            NSString *title = [NSString stringWithFormat:@"%@ (user %d)%s", name, slot + 1, users[i].open ? " - in use" : ""];
-            [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-                (void)a; result = slot; dispatch_semaphore_signal(done);
-            }]];
-        }
-        if (allow_create) [alert addAction:[UIAlertAction actionWithTitle:@"Add user" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            (void)a; result = FRONT_USER_CREATE; dispatch_semaphore_signal(done);
-        }]];
-        if (allow_skip) [alert addAction:[UIAlertAction actionWithTitle:@"Skip" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            (void)a; result = FRONT_USER_SKIP; dispatch_semaphore_signal(done);
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
-            (void)a; dispatch_semaphore_signal(done);
-        }]];
-        return alert;
-    }, ^{
-        dispatch_semaphore_signal(done);
-    });
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    dispatch_async(dispatch_get_main_queue(), ^{ if (!sw_game_is_suspended()) sw_gamepad_reattach_listeners(); });
-    return result;
+    uint32_t eligible = 0, opened = 0;
+    for (int i = 0; i < count; i++) if (users[i].slot >= 0 && users[i].slot < DM_USERS) {
+        eligible |= 1u << users[i].slot;
+        if (users[i].open) opened |= 1u << users[i].slot;
+    }
+    sw_user_select_wait wait = { dispatch_semaphore_create(0), FRONT_USER_CANCEL };
+    sw_present_in_game_user_selector(eligible, opened, allow_create, allow_skip, &wait, sw_user_select_done);
+    dispatch_semaphore_wait(wait.sem, DISPATCH_TIME_FOREVER);
+    return wait.result;
 }
 
 extern void sw_present_in_game_keyboard(

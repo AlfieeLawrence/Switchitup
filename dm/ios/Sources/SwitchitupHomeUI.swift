@@ -146,10 +146,10 @@ struct SwitchitupRootView: View {
             }
             if let pkg = userPickerPkg {
                 SwitchUserSelectorOverlay(
-                    pkg: pkg,
+                    gameName: pkg.name,
                     pad: pad,
                     onCancel: { userPickerPkg = nil },
-                    onStart: { primarySlot, coopSlot in
+                    onStart: { primarySlot in
                         userPickerPkg = nil
                         do { _ = try SwitchSaveLocation.shared.readyURL() }
                         catch {
@@ -158,7 +158,7 @@ struct SwitchitupRootView: View {
                         }
                         SwitchUserProfileStore.shared.activeUserSlot = primarySlot
                         sw_prepare_save_env_for_title(pkg.titleID)
-                        sw_set_selected_users(Int32(primarySlot + 1), Int32(coopSlot >= 0 ? coopSlot + 1 : 0))
+                        sw_set_selected_user(Int32(primarySlot + 1))
                         launchOrResume(pkg)
                     }
                 )
@@ -445,8 +445,7 @@ struct SwitchitupRootView: View {
 
     private var activePickerContentTypes: [UTType] {
         if pickingPackageFolder || pickingExternalPackageFolder || pickingReconnectFolder {
-            // Allow BOTH folders (.swpkg/.swupd) AND items inside them (manifest.json, etc.) so iPadOS never greys out package contents.
-            return [.folder, .item]
+            return [.folder]
         }
         if pickingMoveDestination || pickingSavesFolder || pickingMoveSavesFolder {
             return [.folder]
@@ -2253,7 +2252,7 @@ private struct SwitchSettingsPane: View {
                     let curIdx = settingsUsers.firstIndex(where: { $0.slot == selectedUserSlot }) ?? 0
                     let nextIdx = (curIdx + delta + settingsUsers.count) % settingsUsers.count
                     selectedUserSlot = settingsUsers[nextIdx].slot
-                    userSaves = library.savesForUser(slot: selectedUserSlot)
+                    refreshSelectedUserSaves()
                 }
                 return true
             case 3:
@@ -2780,7 +2779,16 @@ private struct SwitchSettingsPane: View {
         if !list.contains(where: { $0.slot == selectedUserSlot }) {
             selectedUserSlot = list.first?.slot ?? 0
         }
-        userSaves = library.savesForUser(slot: selectedUserSlot)
+        refreshSelectedUserSaves()
+    }
+
+    private func refreshSelectedUserSaves() {
+        do {
+            userSaves = try library.savesForUser(slot: selectedUserSlot)
+        } catch {
+            userSaves = []
+            usersBanner = "Could not read save data: \(error.localizedDescription)"
+        }
     }
 
     private func promptRenameSelectedUser() {
@@ -2868,7 +2876,7 @@ private struct SwitchSettingsPane: View {
                             let uc = userProfiles.userColorPreset(for: u.slot).color
                             Button {
                                 selectedUserSlot = u.slot
-                                userSaves = library.savesForUser(slot: u.slot)
+                                refreshSelectedUserSaves()
                             } label: {
                                 HStack(spacing: 10) {
                                     Circle().fill(uc).frame(width: 34, height: 34)
@@ -2999,6 +3007,7 @@ private struct SwitchSettingsPane: View {
                     Button {
                         let name = selectedUserName
                         if AccountUsers.deleteUser(slot: selectedUserSlot) {
+                            SwitchUserPreferences.clear(slot: selectedUserSlot)
                             if userProfiles.activeUserSlot == selectedUserSlot {
                                 userProfiles.activeUserSlot = 0
                             }
@@ -3027,7 +3036,7 @@ private struct SwitchSettingsPane: View {
                 HStack {
                     Text("\(selectedUserName)'s Save Data").font(.headline)
                     Spacer()
-                    Text("\(userSaves.count) game(s)")
+                    Text("\(userSaves.count) save folder(s)")
                         .font(.caption.weight(.semibold)).foregroundStyle(SwitchTheme.muted)
                 }
                 if userSaves.isEmpty {
@@ -3049,7 +3058,7 @@ private struct SwitchSettingsPane: View {
                             }
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(entry.gameName).font(.subheadline.weight(.bold)).lineLimit(1)
-                                Text("\(SwitchLibraryStore.formatBytes(entry.sizeBytes)) • \(entry.fileCount) file(s) • \(entry.folderName)")
+                                Text("\(entry.shared ? "Shared device save • " : "")\(entry.pending ? "Work copy (may be unsaved) • " : "")\(SwitchLibraryStore.formatBytes(entry.sizeBytes)) • \(entry.fileCount) file(s) • \(entry.folderName)")
                                     .font(.caption).foregroundStyle(SwitchTheme.muted).lineLimit(1)
                             }
                             Spacer()
@@ -3316,43 +3325,33 @@ private struct SwitchSettingsPane: View {
     }
 }
 
-// MARK: - Nintendo Switch-Style User Selector Overlay (with Create/Manage & Co-op Player 2)
+// MARK: - Nintendo Switch-Style User Selector Overlay
 
 private struct SwitchUserSelectorOverlay: View {
-    let pkg: SwitchGamePackage
+    let gameName: String
     @ObservedObject var pad: SwitchitupPadNavigator
     let onCancel: () -> Void
-    let onStart: (_ primarySlot: Int, _ coopSlot: Int) -> Void
+    let onStart: (_ slot: Int) -> Void
+    var eligibleMask: UInt32? = nil
+    var openMask: UInt32 = 0
+    var allowCreate: Bool = true
+    var allowGuest: Bool = false
+    var gameRequested: Bool = false
 
     @State private var users: [AccountUsers.Entry] = []
     @State private var selectedIdx: Int = 0
     @State private var focusedAvatarIdx: Int = 0
-    @State private var focusSection: Int = 0        // 0 = Users row, 1 = Co-op row, 2 = Action buttons
+    @State private var focusSection: Int = 0        // 0 = Users row, 1 = Action buttons
     @State private var focusedActionBtn: Int = 1    // 0 = Back, 1 = Start Software
     @State private var scrollTick: Int = 0
-    @State private var coopEnabled: Bool = false
-    @State private var coopSlot: Int = -1
     @State private var addingUser: Bool = false
     @State private var newUserName: String = ""
     @State private var userError: String?
 
-    private let avatarColors: [Color] = [
-        SwitchTheme.cyan, SwitchTheme.coral, SwitchTheme.mint, SwitchTheme.purple,
-        Color(red: 0.96, green: 0.62, blue: 0.04), Color(red: 0.23, green: 0.51, blue: 0.96),
-        Color(red: 0.92, green: 0.28, blue: 0.60), Color(red: 0.10, green: 0.72, blue: 0.65),
-    ]
-
-    private var canAddUser: Bool { users.count < AccountUsers.maxUsers }
-    private var maxAvatarIdx: Int { max(0, canAddUser ? users.count : users.count - 1) }
-
-    private var coopCandidates: [AccountUsers.Entry] {
-        let p1Slot = users[safe: selectedIdx]?.slot ?? 0
-        return users.filter { $0.slot != p1Slot }
-    }
-
-    private var coopName: String {
-        coopCandidates.first(where: { $0.slot == coopSlot })?.name ?? coopCandidates.first?.name ?? "None"
-    }
+    private var canAddUser: Bool { allowCreate && (gameRequested || users.count < AccountUsers.maxUsers) }
+    private var guestIndex: Int { users.count }
+    private var addIndex: Int { users.count + (allowGuest ? 1 : 0) }
+    private var maxAvatarIdx: Int { max(0, users.count + (allowGuest ? 1 : 0) + (canAddUser ? 1 : 0) - 1) }
 
     var body: some View {
         ZStack {
@@ -3364,7 +3363,7 @@ private struct SwitchUserSelectorOverlay: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Select a User")
                             .font(.system(.title2, design: .rounded).weight(.bold))
-                        Text("\(pkg.name)  •  D-Pad: Navigate  •  A: Select  •  B: Back")
+                        Text("\(gameName)  •  D-Pad: Navigate  •  A: Select  •  B: Back")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(SwitchTheme.muted)
                     }
@@ -3383,12 +3382,10 @@ private struct SwitchUserSelectorOverlay: View {
                             ForEach(Array(users.enumerated()), id: \.offset) { idx, user in
                                 let isSelected = (idx == selectedIdx)
                                 let isFocused = (focusSection == 0 && idx == focusedAvatarIdx)
-                                let isCoop = (coopEnabled && user.slot == coopSlot)
                                 Button {
                                     focusSection = 0
                                     focusedAvatarIdx = idx
                                     selectedIdx = idx
-                                    fixCoopSelection()
                                 } label: {
                                     VStack(spacing: 10) {
                                         ZStack(alignment: .topTrailing) {
@@ -3401,21 +3398,15 @@ private struct SwitchUserSelectorOverlay: View {
                                                         .foregroundStyle(.white)
                                                 )
                                                 .overlay(
-                                                    Circle().stroke(isFocused ? SwitchTheme.cyan : (isSelected ? SwitchTheme.cyanDeep : (isCoop ? SwitchTheme.coral : Color.clear)), lineWidth: isFocused ? 5 : 3)
+                                                    Circle().stroke(isFocused ? SwitchTheme.cyan : (isSelected ? SwitchTheme.cyanDeep : Color.clear), lineWidth: isFocused ? 5 : 3)
                                                         .padding(-5)
                                                 )
-                                            if isSelected {
-                                                Text("P1")
+                                            if openMask & (UInt32(1) << user.slot) != 0 {
+                                                Text("In use")
                                                     .font(.caption2.weight(.heavy))
                                                     .foregroundStyle(.white)
                                                     .padding(.horizontal, 6).padding(.vertical, 2)
                                                     .background(SwitchTheme.cyanDeep, in: Capsule())
-                                            } else if isCoop {
-                                                Text("P2")
-                                                    .font(.caption2.weight(.heavy))
-                                                    .foregroundStyle(.white)
-                                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                                    .background(SwitchTheme.coral, in: Capsule())
                                             }
                                         }
                                         Text(user.name)
@@ -3432,12 +3423,30 @@ private struct SwitchUserSelectorOverlay: View {
                                 .id("user_\(idx)")
                             }
 
+                            if allowGuest {
+                                let guestFocused = (focusSection == 0 && focusedAvatarIdx == guestIndex)
+                                Button {
+                                    focusedAvatarIdx = guestIndex
+                                    onStart(-3)
+                                } label: {
+                                    VStack(spacing: 10) {
+                                        Circle().fill(SwitchTheme.surfaceAlt).frame(width: 82, height: 82)
+                                            .overlay(Image(systemName: "person.fill.questionmark").font(.system(size: 28)).foregroundStyle(SwitchTheme.muted))
+                                            .overlay(Circle().stroke(guestFocused ? SwitchTheme.cyan : Color.clear, lineWidth: 4).padding(-4))
+                                        Text("Guest / Skip").font(.subheadline.weight(.semibold)).foregroundStyle(SwitchTheme.ink)
+                                    }
+                                    .padding(12)
+                                }
+                                .buttonStyle(.plain)
+                                .id("user_\(guestIndex)")
+                            }
+
                             if canAddUser {
-                                let addFocused = (focusSection == 0 && focusedAvatarIdx == users.count)
+                                let addFocused = (focusSection == 0 && focusedAvatarIdx == addIndex)
                                 Button {
                                     focusSection = 0
-                                    focusedAvatarIdx = users.count
-                                    addingUser = true
+                                    focusedAvatarIdx = addIndex
+                                    if gameRequested { onStart(-2) } else { addingUser = true }
                                 } label: {
                                     VStack(spacing: 10) {
                                         Circle()
@@ -3454,7 +3463,7 @@ private struct SwitchUserSelectorOverlay: View {
                                     .overlay(RoundedRectangle(cornerRadius: 18).stroke(addFocused ? SwitchTheme.cyan : Color.clear, lineWidth: 2))
                                 }
                                 .buttonStyle(.plain)
-                                .id("user_\(users.count)")
+                                .id("user_\(addIndex)")
                             }
                         }
                         .padding(.horizontal, 6)
@@ -3467,59 +3476,13 @@ private struct SwitchUserSelectorOverlay: View {
                     }
                 }
 
-                if users.count > 1 {
-                    let coopFocused = (focusSection == 1)
-                    HStack(spacing: 12) {
-                        Button {
-                            focusSection = 1
-                            coopEnabled.toggle()
-                            fixCoopSelection()
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: coopEnabled ? "checkmark.circle.fill" : "circle")
-                                    .font(.title3)
-                                    .foregroundStyle(coopEnabled ? SwitchTheme.coral : SwitchTheme.muted)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Co-op: Second User (Player 2)")
-                                        .font(.subheadline.weight(.bold)).foregroundStyle(SwitchTheme.ink)
-                                    Text(coopEnabled ? "Use Left/Right to change Player 2 (A toggles Co-op)" : "Press A or X to add a second local profile")
-                                        .font(.caption).foregroundStyle(SwitchTheme.muted)
-                                }
-                            }
-                        }
-                        .buttonStyle(.plain)
-
-                        Spacer()
-
-                        if coopEnabled {
-                            HStack(spacing: 8) {
-                                Button { cycleCoop(-1) } label: {
-                                    Image(systemName: "chevron.left.circle.fill").font(.title3).foregroundStyle(SwitchTheme.coral)
-                                }.buttonStyle(.plain)
-                                Text(coopName)
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(SwitchTheme.coral)
-                                    .frame(minWidth: 84)
-                                Button { cycleCoop(1) } label: {
-                                    Image(systemName: "chevron.right.circle.fill").font(.title3).foregroundStyle(SwitchTheme.coral)
-                                }.buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(SwitchTheme.coral.opacity(0.10), in: Capsule())
-                        }
-                    }
-                    .padding(14)
-                    .background(coopFocused ? SwitchTheme.cyan.opacity(0.08) : SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 14))
-                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(coopFocused ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: coopFocused ? 3 : 1))
-                }
-
                 if let err = userError {
                     Text(err).font(.caption.weight(.semibold)).foregroundStyle(SwitchTheme.coral)
                 }
 
                 HStack(spacing: 14) {
-                    let backFocused = (focusSection == 2 && focusedActionBtn == 0)
-                    let startFocused = (focusSection == 2 && focusedActionBtn == 1)
+                    let backFocused = (focusSection == 1 && focusedActionBtn == 0)
+                    let startFocused = (focusSection == 1 && focusedActionBtn == 1)
                     Button(action: onCancel) {
                         Text("Back (B)")
                             .font(.headline)
@@ -3535,7 +3498,7 @@ private struct SwitchUserSelectorOverlay: View {
                     Button { startSelected() } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "play.fill")
-                            Text("Start Software (A)")
+                            Text(gameRequested ? "Select User (A)" : "Start Software (A)")
                         }
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
@@ -3576,47 +3539,39 @@ private struct SwitchUserSelectorOverlay: View {
             case .back:
                 onCancel()
             case .up:
-                if focusSection == 2 { focusSection = users.count > 1 ? 1 : 0 }
-                else if focusSection == 1 { focusSection = 0 }
+                focusSection = 0
             case .down:
-                if focusSection == 0 { focusSection = users.count > 1 ? 1 : 2 }
-                else if focusSection == 1 { focusSection = 2 }
+                focusSection = 1
             case .left:
                 if focusSection == 0 {
                     focusedAvatarIdx = max(0, focusedAvatarIdx - 1)
-                    if focusedAvatarIdx < users.count { selectedIdx = focusedAvatarIdx; fixCoopSelection() }
+                    if focusedAvatarIdx < users.count { selectedIdx = focusedAvatarIdx }
                     scrollTick += 1
-                } else if focusSection == 1 && coopEnabled {
-                    cycleCoop(-1)
-                } else if focusSection == 2 {
+                } else {
                     focusedActionBtn = 0
                 }
             case .right:
                 if focusSection == 0 {
                     focusedAvatarIdx = min(maxAvatarIdx, focusedAvatarIdx + 1)
-                    if focusedAvatarIdx < users.count { selectedIdx = focusedAvatarIdx; fixCoopSelection() }
+                    if focusedAvatarIdx < users.count { selectedIdx = focusedAvatarIdx }
                     scrollTick += 1
-                } else if focusSection == 1 && coopEnabled {
-                    cycleCoop(1)
-                } else if focusSection == 2 {
+                } else {
                     focusedActionBtn = 1
                 }
-            case .secondaryX:
-                if users.count > 1 { coopEnabled.toggle(); fixCoopSelection() }
             case .secondaryY:
-                if canAddUser { addingUser = true }
+                if canAddUser {
+                    if gameRequested { onStart(-2) } else { addingUser = true }
+                }
             case .confirm:
                 if focusSection == 0 {
-                    if focusedAvatarIdx == users.count && canAddUser {
-                        addingUser = true
+                    if focusedAvatarIdx == addIndex && canAddUser {
+                        if gameRequested { onStart(-2) } else { addingUser = true }
+                    } else if focusedAvatarIdx == guestIndex && allowGuest {
+                        onStart(-3)
                     } else {
                         selectedIdx = min(focusedAvatarIdx, max(0, users.count - 1))
-                        fixCoopSelection()
                         startSelected()
                     }
-                } else if focusSection == 1 {
-                    coopEnabled.toggle()
-                    fixCoopSelection()
                 } else {
                     if focusedActionBtn == 0 { onCancel() } else { startSelected() }
                 }
@@ -3626,35 +3581,23 @@ private struct SwitchUserSelectorOverlay: View {
     }
 
     private func startSelected() {
-        let p1 = users[safe: selectedIdx]?.slot ?? 0
-        let p2 = (coopEnabled && coopSlot != p1) ? coopSlot : -1
-        onStart(p1, p2)
-    }
-
-    private func fixCoopSelection() {
-        let cands = coopCandidates
-        if coopEnabled {
-            if !cands.contains(where: { $0.slot == coopSlot }) {
-                coopSlot = cands.first?.slot ?? -1
-            }
-        } else if coopSlot == (users[safe: selectedIdx]?.slot ?? -1) {
-            coopSlot = -1
+        if focusSection == 1 && allowGuest && focusedAvatarIdx == guestIndex { onStart(-3); return }
+        if focusSection == 1 && canAddUser && focusedAvatarIdx == addIndex {
+            if gameRequested { onStart(-2) } else { addingUser = true }
+            return
         }
-    }
-
-    private func cycleCoop(_ delta: Int) {
-        let cands = coopCandidates
-        guard !cands.isEmpty else { coopSlot = -1; return }
-        let idx = cands.firstIndex(where: { $0.slot == coopSlot }) ?? 0
-        coopSlot = cands[(idx + delta + cands.count) % cands.count].slot
+        guard let user = users[safe: selectedIdx] else { return }
+        onStart(user.slot)
     }
 
     private func reloadUsers() {
-        users = AccountUsers.list().users
+        let allUsers = AccountUsers.list().users
+        let eligible = SwitchUserSelection.eligibleSlots(allUsers.map(\.slot), mask: eligibleMask)
+        users = allUsers.filter { eligible.contains($0.slot) }
+        if gameRequested { selectedIdx = SwitchUserSelection.preferredIndex(eligible, opened: openMask) }
         if selectedIdx >= users.count { selectedIdx = 0 }
         focusedAvatarIdx = selectedIdx
         scrollTick += 1
-        fixCoopSelection()
     }
 
     private func createUser() {
@@ -3671,6 +3614,87 @@ private struct SwitchUserSelectorOverlay: View {
         } else {
             userError = "Could not create user (max 8 users, valid UTF-8 name)."
         }
+    }
+}
+
+private weak var activeGameUserSelector: UIViewController?
+
+private struct InGameUserSelector: View {
+    let eligibleMask: UInt32
+    let openMask: UInt32
+    let allowCreate: Bool
+    let allowGuest: Bool
+    let finish: (Int) -> Void
+    @StateObject private var pad = SwitchitupPadNavigator()
+
+    var body: some View {
+        SwitchUserSelectorOverlay(gameName: "Choose who will play", pad: pad,
+                                  onCancel: { finish(-1) }, onStart: finish,
+                                  eligibleMask: eligibleMask, openMask: openMask,
+                                  allowCreate: allowCreate, allowGuest: allowGuest, gameRequested: true)
+            .onAppear {
+                sw_overlay_input_push()
+                pad.start()
+            }
+            .onDisappear {
+                pad.stop()
+                sw_overlay_input_pop()
+                if !sw_game_is_suspended() { sw_gamepad_reattach_listeners() }
+                finish(-1)
+            }
+    }
+}
+
+@_cdecl("sw_present_in_game_user_selector")
+public func swPresentInGameUserSelector(
+    _ eligibleMask: UInt32, _ openMask: UInt32, _ allowCreate: Int32, _ allowGuest: Int32,
+    _ context: UnsafeMutableRawPointer?,
+    _ done: (@convention(c) (UnsafeMutableRawPointer?, Int32) -> Void)?
+) {
+    DispatchQueue.main.async {
+        guard activeGameUserSelector == nil else { done?(context, -1); return }
+        func present(_ retries: Int) {
+            guard activeGameUserSelector == nil else { done?(context, -1); return }
+            guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .flatMap({ $0.windows }).first(where: { $0.isKeyWindow }),
+                  var presenter = window.rootViewController else { done?(context, -1); return }
+            while let next = presenter.presentedViewController { presenter = next }
+            if presenter.isBeingPresented || presenter.isBeingDismissed {
+                guard retries > 0 else { done?(context, -1); return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { present(retries - 1) }
+                return
+            }
+            var completed = false
+            let finish: (Int) -> Void = { result in
+                guard !completed else { return }
+                completed = true
+                guard let host = activeGameUserSelector else { done?(context, Int32(result)); return }
+                guard host.presentingViewController != nil else {
+                    activeGameUserSelector = nil
+                    done?(context, Int32(result))
+                    return
+                }
+                host.dismiss(animated: true) {
+                    activeGameUserSelector = nil
+                    done?(context, Int32(result))
+                }
+            }
+            let host = UIHostingController(rootView: InGameUserSelector(
+                eligibleMask: eligibleMask, openMask: openMask,
+                allowCreate: allowCreate != 0, allowGuest: allowGuest != 0, finish: finish))
+            host.modalPresentationStyle = .overFullScreen
+            host.view.backgroundColor = .clear
+            host.isModalInPresentation = true
+            activeGameUserSelector = host
+            presenter.present(host, animated: true)
+            if host.presentingViewController == nil {
+                completed = true
+                activeGameUserSelector = nil
+                fputs("[RED] user selector: iOS refused presentation\n", stderr)
+                done?(context, -1)
+            }
+        }
+        present(4)
     }
 }
 
@@ -3766,7 +3790,7 @@ private struct SwitchImportChoiceOverlay: View {
             VStack(spacing: 16) {
                 Text("Add a Converted Game (.swpkg)")
                     .font(.system(.title2, design: .rounded).weight(.bold))
-                Text("Play directly from a USB drive, SSD, or microSD card reader, or copy the package onto your iPad.\nTip: In the file browser, open your .swpkg folder and tap 'Open' (top-right), or tap manifest.json.")
+                Text("Play directly from a USB drive, SSD, or microSD card reader, or copy the package onto your iPad.\nIn Files, tap the .swpkg folder to enter it, then tap Open at the top right to select the whole folder.")
                     .font(.subheadline).foregroundStyle(SwitchTheme.muted).multilineTextAlignment(.center)
 
                 Button(action: onAddExternal) {
@@ -4046,7 +4070,7 @@ private struct SwitchLaunchErrorOverlay: View {
 }
 
 
-// MARK: - Unified Document Picker (supports both .swpkg folders AND files inside them, even on Read-Only drives)
+// MARK: - System Document Picker
 
 private struct SwitchDocumentPickerSheet: UIViewControllerRepresentable {
     let contentTypes: [UTType]

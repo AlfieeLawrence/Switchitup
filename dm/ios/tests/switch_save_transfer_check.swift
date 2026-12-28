@@ -64,6 +64,36 @@ struct SaveTransferCheck {
         check(fm.fileExists(atPath: conflictSrc.appendingPathComponent("0400486024DEC000").path), "collision leaves source intact")
         let afterConflict = try fm.contentsOfDirectory(atPath: empty.path)
         check(afterConflict.isEmpty, "collision leaves destination empty")
+
+        let docs = try directory("inventory-docs")
+        let saves = docs.appendingPathComponent("Saves")
+        try fm.createDirectory(at: saves, withIntermediateDirectories: false)
+        func saveFile(_ base: URL, _ name: String, _ contents: String) throws {
+            let folder = base.appendingPathComponent(name)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data(contents.utf8).write(to: folder.appendingPathComponent("data"))
+        }
+        try saveFile(docs, "save", "legacy")
+        try saveFile(docs, "save_user2", "legacy user two")
+        try saveFile(saves, "0400000000000000", "user one")
+        try saveFile(saves, "0400000000000000_user2", "user two")
+        try saveFile(saves, "0400000000000000_user2.work", "pending user two")
+        try saveFile(saves, "0400000000000000_device", "shared")
+        try saveFile(saves, "0400000000000000.new", "not a save")
+        let one = try SwitchSaveInventory.scan(root: saves, documents: docs, includeLegacy: true, slot: 0, activeTitleID: nil)
+        check(one.count == 3 && one.contains(where: { $0.url.lastPathComponent == "save" }), "user one sees legacy, account and shared saves")
+        check(!one.contains(where: { $0.url.lastPathComponent.contains("user2") }), "user one excludes user two")
+        let two = try SwitchSaveInventory.scan(root: saves, documents: docs, includeLegacy: true, slot: 1, activeTitleID: "0400000000000000")
+        check(two.count == 4 && two.contains(where: { $0.url.lastPathComponent == "save_user2" }), "user two sees legacy, account, shared and work saves")
+        check(two.contains(where: { $0.pending && $0.url.lastPathComponent == "0400000000000000_user2.work" }), "active transaction shown separately from committed copy")
+        let withoutLegacy = try SwitchSaveInventory.scan(root: saves, documents: docs, includeLegacy: false, slot: 1, activeTitleID: nil)
+        check(withoutLegacy.count == 2 && !withoutLegacy.contains(where: { $0.pending }), "custom root excludes legacy and stale transactions")
+        try saveFile(saves, "0400486024DEC000", "new Zelda")
+        let migrated = try SwitchSaveInventory.scan(root: saves, documents: docs, includeLegacy: true, slot: 0, activeTitleID: nil)
+        check(migrated.contains(where: { $0.url.lastPathComponent == "save" }) &&
+              migrated.contains(where: { $0.url.lastPathComponent == "0400486024DEC000" }),
+              "both legacy and current saves remain visible")
+        check(fm.fileExists(atPath: docs.appendingPathComponent("save/data").path), "inventory never changes saves")
         print("save transfer checks passed")
     }
 }

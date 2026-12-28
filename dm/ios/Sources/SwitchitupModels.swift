@@ -145,12 +145,14 @@ struct SwitchGameMoveProgress: Equatable {
 }
 
 struct SwitchUserSaveEntry: Identifiable, Hashable {
-    var id: String { "\(titleID)_\(folderName)" }
+    var id: String { directoryURL.path }
     let titleID: String
     let folderName: String
     let gameName: String
     let iconURL: URL?
     let directoryURL: URL
+    let shared: Bool
+    let pending: Bool
     let sizeBytes: Int64
     let fileCount: Int
     let modifiedDate: Date?
@@ -328,6 +330,15 @@ final class SwitchLibraryStore: ObservableObject {
         if let data = try? JSONEncoder().encode(records) {
             try? data.write(to: Self.externalRegistryURL, options: .atomic)
         }
+    }
+
+    private func loadExternalRecordsChecked() throws -> [SwitchExternalGameRecord] {
+        guard FileManager.default.fileExists(atPath: Self.externalRegistryURL.path) else { return [] }
+        return try JSONDecoder().decode([SwitchExternalGameRecord].self, from: Data(contentsOf: Self.externalRegistryURL))
+    }
+
+    private func saveExternalRecordsChecked(_ records: [SwitchExternalGameRecord]) throws {
+        try JSONEncoder().encode(records).write(to: Self.externalRegistryURL, options: .atomic)
     }
 
     private static func volumeDisplayName(for url: URL) -> String {
@@ -631,105 +642,47 @@ final class SwitchLibraryStore: ObservableObject {
 
     // MARK: - Per-User Save Inspector
 
-    func savesForUser(slot: Int) -> [SwitchUserSaveEntry] {
-        let fm = FileManager.default
-        let root = Self.activeSavesRootURL
-        guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey], options: [.skipsHiddenFiles]) else {
-            return []
-        }
-        let suffix = slot > 0 ? "_user\(slot + 1)" : ""
-        var out: [SwitchUserSaveEntry] = []
-        for url in items {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { continue }
-            let name = url.lastPathComponent
-            let titleID: String
-            if slot == 0 {
-                // Slot 0 owns base <TitleID> folders (not ending in _user2.._user8)
-                var isOtherUser = false
-                for u in 2...8 where name.hasSuffix("_user\(u)") { isOtherUser = true; break }
-                if isOtherUser { continue }
-                titleID = name
-            } else {
-                guard name.hasSuffix(suffix) else { continue }
-                titleID = String(name.dropLast(suffix.count))
-            }
-            var totalSize: Int64 = 0
-            var fileCount = 0
-            let dirKeys: Set<URLResourceKey> = [.contentModificationDateKey]
-            let fileKeys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
-            var latestMod: Date? = (try? url.resourceValues(forKeys: dirKeys).contentModificationDate)
-            if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: Array(fileKeys)) {
-                for case let f as URL in enumerator {
-                    if let rv = try? f.resourceValues(forKeys: fileKeys), rv.isDirectory != true {
-                        totalSize += Int64(rv.fileSize ?? 0)
-                        fileCount += 1
-                        if let m = rv.contentModificationDate, (latestMod == nil || m > latestMod!) {
-                            latestMod = m
-                        }
-                    }
-                }
-            }
-            guard fileCount > 0 || totalSize > 0 else { continue }
-            let matched = games.first(where: { $0.titleID.caseInsensitiveCompare(titleID) == .orderedSame })
-            out.append(SwitchUserSaveEntry(
-                titleID: titleID,
-                folderName: name,
-                gameName: matched?.name ?? titleID,
-                iconURL: matched?.iconURL,
-                directoryURL: url,
-                sizeBytes: totalSize,
-                fileCount: fileCount,
-                modifiedDate: latestMod
-            ))
+    func savesForUser(slot: Int) throws -> [SwitchUserSaveEntry] {
+        var active = [CChar](repeating: 0, count: 64)
+        let activeID = sw_active_title_id(&active, active.count) != 0 ? String(cString: active) : nil
+        let includeLegacy = UserDefaults.standard.string(forKey: "sw.saves.root")?.isEmpty != false
+        let entries = try SwitchSaveInventory.scan(root: Self.activeSavesRootURL, documents: Self.docsURL,
+                                                   includeLegacy: includeLegacy, slot: slot, activeTitleID: activeID)
+        let out = entries.map { entry in
+            let matched = games.first(where: { $0.titleID.caseInsensitiveCompare(entry.titleID) == .orderedSame })
+            return SwitchUserSaveEntry(titleID: entry.titleID, folderName: entry.url.lastPathComponent,
+                                       gameName: matched?.name ?? entry.titleID, iconURL: matched?.iconURL,
+                                       directoryURL: entry.url, shared: entry.shared, pending: entry.pending,
+                                       sizeBytes: entry.sizeBytes, fileCount: entry.fileCount,
+                                       modifiedDate: entry.modifiedDate)
         }
         return out.sorted { ($0.modifiedDate ?? .distantPast) > ($1.modifiedDate ?? .distantPast) }
-    }
-
-    // MARK: - Package Root Resolution (handles picking either a .swpkg/.swupd folder OR a file inside it)
-
-    private static func resolvePackageRoot(from pickedURL: URL) -> (root: URL, pickedWasFile: Bool) {
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        let exists = fm.fileExists(atPath: pickedURL.path, isDirectory: &isDir)
-        let startDir = (exists && isDir.boolValue) ? pickedURL : pickedURL.deletingLastPathComponent()
-        let pickedWasFile = !(exists && isDir.boolValue)
-        var candidate = startDir
-        for _ in 0..<3 {
-            if fm.fileExists(atPath: candidate.appendingPathComponent("manifest.json").path)
-                || fm.fileExists(atPath: candidate.appendingPathComponent("update_manifest.json").path) {
-                return (candidate, pickedWasFile)
-            }
-            let parent = candidate.deletingLastPathComponent()
-            if parent.path == candidate.path || parent.path.isEmpty { break }
-            candidate = parent
-        }
-        return (startDir, pickedWasFile)
     }
 
     func linkExternalPackageFolder(from pickedURL: URL) {
         let scoped = pickedURL.startAccessingSecurityScopedResource()
         defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
-        let resolved = Self.resolvePackageRoot(from: pickedURL)
-        let pkgURL = resolved.root
-        let pkgScoped = (pkgURL != pickedURL) ? pkgURL.startAccessingSecurityScopedResource() : false
-        defer { if pkgScoped { pkgURL.stopAccessingSecurityScopedResource() } }
+        let pkgURL = pickedURL
 
         let manURL = pkgURL.appendingPathComponent("manifest.json")
         guard let data = try? Data(contentsOf: manURL),
               let man = try? JSONDecoder().decode(SwitchGameManifest.self, from: data) else {
-            statusBanner = "Selected item is missing manifest.json. Navigate into your .swpkg folder and tap 'Open' (top-right), or pick manifest.json."
+            statusBanner = "Selected folder is missing a valid manifest.json. Enter the .swpkg folder and tap Open."
             return
         }
         guard Self.folderHasRomFS(pkgURL) else {
-            if resolved.pickedWasFile {
-                statusBanner = "iPadOS only granted access to that single file. Navigate inside \(pkgURL.lastPathComponent) and tap 'Open' in the top-right corner to grant folder access."
-            } else {
-                statusBanner = "Selected external folder is missing romfs.img or romfs/."
-            }
+            statusBanner = "Selected external folder is missing romfs.img or romfs/."
             return
         }
-        let bookmarkB64 = (try? pkgURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil).base64EncodedString()) ?? ""
+        let bookmarkB64: String
+        var records: [SwitchExternalGameRecord]
+        do {
+            bookmarkB64 = try pkgURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil).base64EncodedString()
+            records = try loadExternalRecordsChecked()
+        } catch {
+            statusBanner = "Could not save access to the selected game folder: \(error.localizedDescription)"
+            return
+        }
         let localDir = Self.externalCacheRootURL.appendingPathComponent(man.title_id, isDirectory: true)
         do {
             try Self.syncSmallLocalFiles(from: pkgURL, to: localDir, iconName: man.icon)
@@ -738,7 +691,6 @@ final class SwitchLibraryStore: ObservableObject {
             return
         }
 
-        var records = loadExternalRecords()
         let existingCachePref = records.first(where: { $0.titleID == man.title_id })?.cacheOnExternalDrive ?? false
         records.removeAll(where: { $0.titleID == man.title_id })
         let vol = Self.volumeDisplayName(for: pkgURL)
@@ -754,7 +706,11 @@ final class SwitchLibraryStore: ObservableObject {
             cacheOnExternalDrive: existingCachePref,
             addedAt: Date().timeIntervalSince1970
         ))
-        saveExternalRecords(records)
+        do { try saveExternalRecordsChecked(records) }
+        catch {
+            statusBanner = "Could not save the external game entry: \(error.localizedDescription)"
+            return
+        }
 
         let hasInternal = FileManager.default.fileExists(atPath: Self.gamesRootURL.appendingPathComponent(man.title_id).path)
         let extra = hasInternal ? " (Your internal copy and saves were kept.)" : " (RomFS & shaders read directly from \(vol).)"
@@ -957,10 +913,7 @@ final class SwitchLibraryStore: ObservableObject {
     func importPackageFolder(from pickedURL: URL) {
         let scoped = pickedURL.startAccessingSecurityScopedResource()
         defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
-        let resolved = Self.resolvePackageRoot(from: pickedURL)
-        let pkgURL = resolved.root
-        let pkgScoped = (pkgURL != pickedURL) ? pkgURL.startAccessingSecurityScopedResource() : false
-        defer { if pkgScoped { pkgURL.stopAccessingSecurityScopedResource() } }
+        let pkgURL = pickedURL
         let fm = FileManager.default
 
         // Check if this is an update/DLC package (.swupd)
@@ -978,7 +931,11 @@ final class SwitchLibraryStore: ObservableObject {
             }
 
             if hasInternal {
-                mergeDirectory(from: pkgURL, to: internalTarget, skipNames: ["update_manifest.json"])
+                do { try mergeDirectory(from: pkgURL, to: internalTarget, skipNames: ["update_manifest.json"]) }
+                catch {
+                    statusBanner = "Could not apply update; the game files may be incomplete: \(error.localizedDescription)"
+                    return
+                }
                 Self.updateManifestVersion(in: internalTarget, upd: upd)
             }
             if let idx = extIdx {
@@ -986,7 +943,11 @@ final class SwitchLibraryStore: ObservableObject {
                 if let extURL = res.url {
                     let extScoped = extURL.startAccessingSecurityScopedResource()
                     defer { if extScoped { extURL.stopAccessingSecurityScopedResource() } }
-                    mergeDirectory(from: pkgURL, to: extURL, skipNames: ["update_manifest.json"])
+                    do { try mergeDirectory(from: pkgURL, to: extURL, skipNames: ["update_manifest.json"]) }
+                    catch {
+                        statusBanner = "Could not apply update to the external game; files may be incomplete: \(error.localizedDescription)"
+                        return
+                    }
                     Self.updateManifestVersion(in: extURL, upd: upd)
                     let localDir = Self.externalCacheRootURL.appendingPathComponent(upd.title_id, isDirectory: true)
                     try? Self.syncSmallLocalFiles(from: extURL, to: localDir, iconName: records[idx].iconFileName)
@@ -1011,13 +972,24 @@ final class SwitchLibraryStore: ObservableObject {
             statusBanner = "Selected item is missing manifest.json or update_manifest.json. Navigate into your .swpkg folder and tap 'Open' (top-right)."
             return
         }
-        if resolved.pickedWasFile && !Self.folderHasRomFS(pkgURL) {
-            statusBanner = "iPadOS only granted access to that single file. Navigate inside \(pkgURL.lastPathComponent) and tap 'Open' in the top-right corner to import the whole package."
+        if !Self.folderHasRomFS(pkgURL) {
+            statusBanner = "Selected game folder is missing romfs.img or romfs/."
             return
         }
         let target = Self.gamesRootURL.appendingPathComponent(man.title_id, isDirectory: true)
-        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
-        mergeDirectory(from: pkgURL, to: target, skipNames: [])
+        let sourcePath = pkgURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let targetPath = target.standardizedFileURL.resolvingSymlinksInPath().path
+        guard sourcePath != targetPath, !targetPath.hasPrefix(sourcePath + "/"), !sourcePath.hasPrefix(targetPath + "/") else {
+            statusBanner = "That game is already in the selected iPad storage location."
+            return
+        }
+        do {
+            try fm.createDirectory(at: target, withIntermediateDirectories: true)
+            try mergeDirectory(from: pkgURL, to: target, skipNames: [])
+        } catch {
+            statusBanner = "Could not import \(man.name); the copied game may be incomplete: \(error.localizedDescription)"
+            return
+        }
         let ver = man.version ?? "1.0.0"
         statusBanner = "Imported \(man.name) (Ver. \(ver)) to iPad storage."
         reload()
@@ -1037,20 +1009,20 @@ final class SwitchLibraryStore: ObservableObject {
         }
     }
 
-    private func mergeDirectory(from src: URL, to dst: URL, skipNames: [String]) {
+    private func mergeDirectory(from src: URL, to dst: URL, skipNames: [String]) throws {
         let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(at: src, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
+        let items = try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: [.isDirectoryKey])
         for item in items {
             if skipNames.contains(item.lastPathComponent) { continue }
             let destItem = dst.appendingPathComponent(item.lastPathComponent)
             var isDir: ObjCBool = false
             fm.fileExists(atPath: item.path, isDirectory: &isDir)
             if isDir.boolValue {
-                try? fm.createDirectory(at: destItem, withIntermediateDirectories: true)
-                mergeDirectory(from: item, to: destItem, skipNames: [])
+                try fm.createDirectory(at: destItem, withIntermediateDirectories: true)
+                try mergeDirectory(from: item, to: destItem, skipNames: [])
             } else {
-                if fm.fileExists(atPath: destItem.path) { try? fm.removeItem(at: destItem) }
-                try? fm.copyItem(at: item, to: destItem)
+                if fm.fileExists(atPath: destItem.path) { try fm.removeItem(at: destItem) }
+                try fm.copyItem(at: item, to: destItem)
             }
         }
     }

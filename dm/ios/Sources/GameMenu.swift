@@ -4,6 +4,17 @@
 // Built only while open and released when closed (zero gameplay overhead).
 import UIKit
 
+@_silgen_name("sw_user_menu_accent")
+private func gameMenuAccentRGB(_ deep: Int32) -> UInt32
+
+private func gameMenuAccent(deep: Bool) -> UIColor {
+    let rgb = gameMenuAccentRGB(deep ? 1 : 0)
+    let scale: CGFloat = deep ? 0.75 / 255.0 : 1.0 / 255.0
+    return UIColor(red: CGFloat((rgb >> 16) & 255) * scale,
+                   green: CGFloat((rgb >> 8) & 255) * scale,
+                   blue: CGFloat(rgb & 255) * scale, alpha: 1)
+}
+
 var gameMenuModel: LauncherModel?
 
 enum GameMenuText: Int, CaseIterable {
@@ -192,7 +203,7 @@ private final class SidebarRowControl: UIControl {
             badgeLabel.text = row.on ? "  On  " : "  Off  "
             badgeLabel.textColor = row.on ? .white : UIColor.white.withAlphaComponent(0.55)
             badgeLabel.backgroundColor = row.on
-                ? UIColor(red: 0.06, green: 0.62, blue: 0.36, alpha: 0.95)
+                ? gameMenuAccent(deep: true)
                 : UIColor.white.withAlphaComponent(0.10)
             chevronView.isHidden = true
             constraints += [
@@ -267,7 +278,7 @@ private final class SidebarRowControl: UIControl {
         if focused {
             backgroundColor = row.destructive
                 ? UIColor(red: 0.72, green: 0.16, blue: 0.18, alpha: 0.92)
-                : UIColor(red: 0.06, green: 0.50, blue: 0.30, alpha: 0.95)
+                : gameMenuAccent(deep: true)
             layer.borderColor = UIColor.white.withAlphaComponent(0.45).cgColor
         } else {
             backgroundColor = UIColor.white.withAlphaComponent(0.04)
@@ -318,7 +329,7 @@ private final class GameSidebarView: UIView {
         dotCoral.layer.cornerRadius = 5
         panel.addSubview(dotCoral)
 
-        dotCyan.backgroundColor = UIColor(red: 0.0, green: 0.76, blue: 0.89, alpha: 1)
+        dotCyan.backgroundColor = gameMenuAccent(deep: false)
         dotCyan.layer.cornerRadius = 5
         panel.addSubview(dotCyan)
 

@@ -12,6 +12,13 @@ NSString * const DuoHarnessInputDidChangeNotification = @"DuoHarnessInputDidChan
 static pthread_mutex_t g_input_lock = PTHREAD_MUTEX_INITIALIZER;
 static DuoHarnessState g_state;
 
+uint32_t sw_user_menu_accent(int deep) { return deep ? 0x0284C7 : 0x0EA5E9; }
+void sw_present_in_game_user_selector(uint32_t eligible, uint32_t opened, int create, int skip,
+                                     void *ctx, void (*done)(void *, int)) {
+    (void)eligible; (void)opened; (void)create; (void)skip;
+    done(ctx, -1);
+}
+
 DuoHarnessInput duo_harness_input(void) {
     pthread_mutex_lock(&g_input_lock);
     DuoHarnessInput value = g_state.input;

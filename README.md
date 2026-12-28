@@ -82,7 +82,7 @@ Switchitup supports playing converted `.swpkg` games directly from external USB-
 
 1. **Copy your `.swpkg` folder onto the external drive** (use **Copy to External Drive…** in the Windows Desktop Panel, or copy the `<TitleID>.swpkg` folder onto an exFAT/APFS USB drive or microSD card).
 2. **Plug the drive or card reader into your iPad** over USB-C.
-3. In Switchitup, choose **Add Game → Play from External Drive (In Place)** (or **Settings → Saves & Storage Location → Add Game from External Drive**) and select the `.swpkg` folder.
+3. In Switchitup, choose **Add Game → Play from External Drive (In Place)** (or **Settings → Saves & Storage Location → Add Game from External Drive**). In Files, tap the `.swpkg` folder to enter it, then tap **Open** at the top right. To copy it instead, choose **Import to iPad Storage** and select the folder the same way.
 4. **What stays on the drive vs iPad:** Large game data (`romfs.img`) and converted shaders (`msl/`) are read directly from the external drive. Only the small signed `code/game.dylib`, icon, manifest, and `dm/` metadata are cached locally in `Documents/ExternalCache/<TitleID>/`.
 5. **Saves & per-game pipeline caches:** Saves (`Documents/Saves/<TitleID>/`) and each game's separate pipeline cache (`Documents/PipelineCache/<TitleID>/`) stay on the iPad by default so preparation runs only once per game and switching games never invalidates another game's cache. On an external game's page you can optionally toggle **Pipeline Cache Location** to store its cache on the external drive (`switchitup_cache/` inside the `.swpkg`) to save iPad space.
 6. **Moving games safely:** Open any game's page and select **Move Game to External Drive…** or **Move Game to iPad Storage…** to copy with free-space checks, live progress, cancellation (**B**), and full file verification before removing the original — while preserving saves and pipeline caches.
@@ -91,6 +91,8 @@ Switchitup supports playing converted `.swpkg` games directly from external USB-
 ### Changing the saves folder
 
 Close any suspended game first. In **Settings → Saves & Storage Location**, **Choose Saves Folder…** switches to the selected folder without copying existing saves. **Safely Move Saves…** copies all users' saves and the shared user registry to an empty folder, verifies their contents, and keeps the original as a backup. Reconnect the selected drive if it is unavailable; games will not start with a different saves folder silently.
+
+**Settings → Users & Saves** lists each user's account saves and shared device saves. For an active game it also lists work copies, which may contain unsaved changes. A game can request another user during play; its selector shows eligible profiles and offers **Guest / Skip** only when the game permits skipping user selection. What happens after skipping is determined by the game.
 
 ---
 

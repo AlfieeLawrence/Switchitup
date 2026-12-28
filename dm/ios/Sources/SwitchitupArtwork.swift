@@ -43,25 +43,22 @@ final class SwitchUserProfileStore: ObservableObject {
     static let shared = SwitchUserProfileStore()
     @Published var revision: Int = 0
 
-    private static let activeSlotKey = "sw.user.activeSlot"
-    private static func userColorKey(_ slot: Int) -> String { "sw.user.(slot).avatarColor" }
-    private static func menuColorKey(_ slot: Int) -> String { "sw.user.(slot).menuColor" }
-
     var activeUserSlot: Int {
         get {
-            let saved = UserDefaults.standard.object(forKey: Self.activeSlotKey) as? Int ?? 0
+            let saved = UserDefaults.standard.object(forKey: SwitchUserPreferences.activeSlotKey) as? Int ?? 0
             return (saved >= 0 && saved < 8) ? saved : 0
         }
         set {
             let clamped = max(0, min(7, newValue))
-            UserDefaults.standard.set(clamped, forKey: Self.activeSlotKey)
+            SwitchUserPreferences.migrateSharedColours()
+            UserDefaults.standard.set(clamped, forKey: SwitchUserPreferences.activeSlotKey)
             AccountUsers.select(clamped)
             revision &+= 1
         }
     }
 
     func userColorPreset(for slot: Int) -> SwitchColorPreset {
-        if let id = UserDefaults.standard.string(forKey: Self.userColorKey(slot)) {
+        if let id = SwitchUserPreferences.value("avatarColor", slot: slot) {
             return SwitchColorPreset.byID(id)
         }
         let presets = SwitchColorPreset.all
@@ -69,12 +66,12 @@ final class SwitchUserProfileStore: ObservableObject {
     }
 
     func setUserColor(_ id: String, for slot: Int) {
-        UserDefaults.standard.set(id, forKey: Self.userColorKey(slot))
+        SwitchUserPreferences.set(id, field: "avatarColor", slot: slot)
         revision &+= 1
     }
 
     func menuColorID(for slot: Int) -> String {
-        UserDefaults.standard.string(forKey: Self.menuColorKey(slot)) ?? "cyan"
+        SwitchUserPreferences.value("menuColor", slot: slot) ?? "follow"
     }
 
     func menuColorPreset(for slot: Int) -> SwitchColorPreset {
@@ -84,13 +81,23 @@ final class SwitchUserProfileStore: ObservableObject {
     }
 
     func setMenuColor(_ id: String, for slot: Int) {
-        UserDefaults.standard.set(id, forKey: Self.menuColorKey(slot))
+        SwitchUserPreferences.set(id, field: "menuColor", slot: slot)
         revision &+= 1
     }
 
     var activeMenuPreset: SwitchColorPreset {
         menuColorPreset(for: activeUserSlot)
     }
+}
+
+@_cdecl("sw_user_menu_accent")
+public func swUserMenuAccent(_ deep: Int32) -> UInt32 {
+    let preset = SwitchUserProfileStore.shared.activeMenuPreset
+    let values = deep != 0 ? preset.deepL : (preset.r, preset.g, preset.b)
+    let r = UInt32((values.0 * 255).rounded())
+    let g = UInt32((values.1 * 255).rounded())
+    let b = UInt32((values.2 * 255).rounded())
+    return (r << 16) | (g << 8) | b
 }
 
 enum SwitchTheme {

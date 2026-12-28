@@ -1,5 +1,93 @@
 import Foundation
 
+enum SwitchSaveInventory {
+    struct Entry {
+        let titleID: String
+        let url: URL
+        let shared: Bool
+        let pending: Bool
+        let sizeBytes: Int64
+        let fileCount: Int
+        let modifiedDate: Date?
+    }
+
+    static func scan(root: URL, documents: URL, includeLegacy: Bool, slot: Int,
+                     activeTitleID: String?) throws -> [Entry] {
+        guard (0..<8).contains(slot) else {
+            throw NSError(domain: "SwitchitupSaves", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Invalid user slot."])
+        }
+        let fm = FileManager.default
+        let folders = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey])
+        let userSuffix = slot == 0 ? "" : "_user\(slot + 1)"
+        var candidates: [(String, URL, Bool)] = []
+        var seen = Set<String>()
+        func addCandidate(_ tid: String, _ path: URL, _ shared: Bool) {
+            if seen.insert(path.path).inserted { candidates.append((tid, path, shared)) }
+        }
+        for folder in folders {
+            let name = folder.lastPathComponent
+            guard name.count >= 16 else { continue }
+            let tid = String(name.prefix(16))
+            guard tid.utf8.count == 16,
+                  tid.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else { continue }
+            var suffix = String(name.dropFirst(16))
+            var committed = folder
+            if suffix.hasSuffix(".work"), activeTitleID?.caseInsensitiveCompare(tid) == .orderedSame {
+                suffix.removeLast(5)
+                committed = URL(fileURLWithPath: String(folder.path.dropLast(5)), isDirectory: true)
+            }
+            if suffix == userSuffix {
+                addCandidate(tid, committed, false)
+            } else if suffix == "_device" {
+                addCandidate(tid, committed, true)
+            }
+        }
+        let legacyID = "0400486024DEC000"
+        let legacy = documents.appendingPathComponent("save", isDirectory: true)
+        if includeLegacy, fm.fileExists(atPath: legacy.path) {
+            addCandidate(legacyID, URL(fileURLWithPath: legacy.path + userSuffix), false)
+            addCandidate(legacyID, URL(fileURLWithPath: legacy.path + "_device"), true)
+        }
+
+        var result: [Entry] = []
+        for (tid, committed, shared) in candidates {
+            let work = URL(fileURLWithPath: committed.path + ".work", isDirectory: true)
+            var foldersToInspect = [(committed, false)]
+            if activeTitleID?.caseInsensitiveCompare(tid) == .orderedSame {
+                foldersToInspect.append((work, true))
+            }
+            for (folder, pending) in foldersToInspect {
+                var isDirectory: ObjCBool = false
+                guard fm.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue else { continue }
+                var enumerationError: Error?
+                guard let enumerator = fm.enumerator(at: folder,
+                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+                    errorHandler: { _, error in enumerationError = error; return false }) else {
+                    throw NSError(domain: "SwitchitupSaves", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Cannot read save folder \(folder.lastPathComponent)."])
+                }
+                var size: Int64 = 0
+                var count = 0
+                var modified = try folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                for case let file as URL in enumerator {
+                    let values = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
+                    guard values.isRegularFile == true else { continue }
+                    count += 1
+                    size += Int64(values.fileSize ?? 0)
+                    if let date = values.contentModificationDate, modified == nil || date > modified! { modified = date }
+                }
+                if let enumerationError { throw enumerationError }
+                if count > 0 {
+                    result.append(Entry(titleID: tid, url: folder, shared: shared, pending: pending,
+                                        sizeBytes: size, fileCount: count, modifiedDate: modified))
+                }
+            }
+        }
+        return result
+    }
+}
+
 enum SwitchSaveTransfer {
     private struct Entry: Equatable {
         let relativePath: String
