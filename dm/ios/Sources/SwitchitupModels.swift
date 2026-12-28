@@ -1533,6 +1533,13 @@ struct SwitchGamePrefs: Equatable {
 
     static func load(for titleID: String) -> SwitchGamePrefs {
         let d = UserDefaults.standard
+        // A game with no saved settings of its own inherits the Global Defaults scope.
+        if titleID != "global" {
+            let own = "sw.game.\(titleID)."
+            if !d.dictionaryRepresentation().keys.contains(where: { $0.hasPrefix(own) }) {
+                return load(for: "global")
+            }
+        }
         let p = "sw.game.\(titleID)."
         var r = SwitchGamePrefs()
         if let v = d.string(forKey: p + "fpsTarget") { r.fpsTarget = v }
