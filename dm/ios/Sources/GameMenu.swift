@@ -427,7 +427,7 @@ private final class GameSidebarView: UIView {
     private func cycleScale(_ dir: Int) {
         let opts = [80, 100, 120]
         let cur = dm_pad_scale()
-        let i = opts.firstIndex(of: cur) ?? 1
+        let i = opts.firstIndex(of: Int(cur)) ?? 1
         let n = opts[(i + dir + opts.count) % opts.count]
         dm_pad_scale_set(n)
         rebuild()
@@ -436,7 +436,7 @@ private final class GameSidebarView: UIView {
     private func cycleOpacity(_ dir: Int) {
         let opts = [25, 50, 75, 100]
         let cur = dm_pad_opacity()
-        let i = opts.firstIndex(of: cur) ?? 1
+        let i = opts.firstIndex(of: Int(cur)) ?? 1
         let n = opts[(i + dir + opts.count) % opts.count]
         dm_pad_opacity_set(n)
         rebuild()
