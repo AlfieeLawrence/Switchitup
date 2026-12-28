@@ -92,6 +92,44 @@ static int parse_int(const char *v, int *out) {
     return 1;
 }
 
+static int apply_raw_build(dm_game_t *g, char *display, char *entries) {
+    int found[DM_GAME_MAX_MODS] = {0};
+    char *main_id = NULL, *save = NULL;
+    for (char *entry = strtok_r(entries, "\t", &save); entry; entry = strtok_r(NULL, "\t", &save)) {
+        char *eq = strchr(entry, '=');
+        if (!eq || eq == entry || !eq[1]) {
+            fprintf(stderr, "[RED] game profile: invalid build module entry\n");
+            return 0;
+        }
+        *eq++ = 0;
+        if (!strcmp(entry, "main")) main_id = eq;
+        for (int i = 0; i < g->nmod; i++)
+            if (!strcmp(entry, g->modules[i])) found[i] = 1;
+    }
+    if (!main_id) return 1;
+    int build_index = 0;
+    while (build_index < g->nbuild_modules && strcmp(g->build_modules[build_index].key, main_id)) build_index++;
+    if ((build_index == g->nbuild_modules && g->nbuild_modules >= DM_GAME_MAX_BUILDS) ||
+        g->ndisplay_versions >= DM_GAME_MAX_BUILDS) {
+        fprintf(stderr, "[RED] game profile: too many build rows\n");
+        return 0;
+    }
+    size_t size = 1;
+    for (int i = 0; i < g->nmod; i++) if (found[i]) size += strlen(g->modules[i]) + 1;
+    char *modules = malloc(size);
+    if (!modules) abort();
+    modules[0] = 0;
+    for (int i = 0; i < g->nmod; i++) if (found[i]) {
+        if (*modules) strcat(modules, " ");
+        strcat(modules, g->modules[i]);
+    }
+    if (build_index == g->nbuild_modules) g->nbuild_modules++;
+    g->build_modules[build_index] = (dm_game_pair_t){prof_dup(main_id), prof_dup(modules)};
+    g->display_versions[g->ndisplay_versions++] = (dm_game_pair_t){prof_dup(main_id), prof_dup(display)};
+    free(modules);
+    return 1;
+}
+
 static void apply_kv(dm_game_t *g, const char *k, const char *v, const char *v2) {
     uint64_t u = 0;
     int iv = 0;
@@ -202,6 +240,9 @@ static int parse_text_locked(char *text) {
     prof_free_strs();
     g_nprogs = 0;
     dm_game_t *cur = NULL;
+    struct raw_build { dm_game_t *game; char *display; char *entries; };
+    struct raw_build raw_builds[DM_GAME_MAX_PROGS * DM_GAME_MAX_BUILDS];
+    int nraw = 0;
     char *p = text;
     while (*p) {
         char *line = p;
@@ -232,6 +273,16 @@ static int parse_text_locked(char *text) {
         char *t2 = strchr(v1, '\t');
         char *v2 = NULL;
         if (t2) { *t2 = 0; v2 = t2 + 1; }
+        if (!strcmp(line, "build")) {
+            char *t3 = v2 ? strchr(v2, '\t') : NULL;
+            if (!t3 || nraw >= DM_GAME_MAX_PROGS * DM_GAME_MAX_BUILDS) {
+                fprintf(stderr, "[RED] game profile: invalid or excessive build rows\n");
+                return 0;
+            }
+            *t3 = 0;
+            raw_builds[nraw++] = (struct raw_build){cur, v2, t3 + 1};
+            continue;
+        }
         apply_kv(cur, line, v1, v2);
     }
     if (!g_nprogs) {
@@ -239,6 +290,8 @@ static int parse_text_locked(char *text) {
         g_nprogs = 1;
         return 0;
     }
+    for (int i = 0; i < nraw; i++)
+        if (!apply_raw_build(raw_builds[i].game, raw_builds[i].display, raw_builds[i].entries)) return 0;
     g_loaded = 1;
     g_loaded_from_file = 1;
     return 1;
@@ -264,7 +317,14 @@ int dm_game_load_file(const char *path) {
     if (!text) return 0;
     pthread_mutex_lock(&g_prof_mu);
     int ok = parse_text_locked(text);
-    if (ok) publish_cur_locked();
+    if (!ok) {
+        prof_free_strs();
+        dm_game_default_fill(&g_progs[0]);
+        g_nprogs = 1;
+        g_loaded = 1;
+        g_loaded_from_file = 0;
+    }
+    publish_cur_locked();
     pthread_mutex_unlock(&g_prof_mu);
     free(text);
     return ok;

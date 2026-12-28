@@ -29,6 +29,22 @@ int main(void) {
     cp_open(&q, 2, 4, 1, 0, 0);
     CHECK(cp_step(&q, 3, 0, 0, 0, 0, 0) == CP_SETTLE && q.ok, "the minimum in and no controller left to join: done");
 
+    cp_open(&q, 2, 2, 1, 0, 0);
+    q.require_confirm = 1;
+    CHECK(cp_step(&q, 2, 0, 0, 0, 0, 0) == CP_OPEN, "manual prompt stays open after all players join");
+    CHECK(cp_step(&q, 2, 0, 1, 0, 0, 0) == CP_SETTLE && q.ok, "manual prompt closes on a fresh A");
+
+    cp_open(&q, 1, 4, 1, 0, 0);
+    q.require_confirm = 1;
+    cp_joined(&q, 1, 0);
+    CHECK(cp_step(&q, 1, 0, 1, 0, 0, 0) == CP_OPEN, "player 1 joining with A does not confirm when the reported count stays at one");
+    CHECK(cp_step(&q, 1, 0, 0, 0, 0, 0) == CP_OPEN && cp_step(&q, 1, 0, 1, 0, 0, 0) == CP_SETTLE && q.ok, "a fresh A after joining confirms");
+    cp_open(&q, 1, 4, 1, 0, 0);
+    q.require_confirm = 1;
+    cp_joined(&q, 0, 1);
+    CHECK(cp_step(&q, 1, 0, 0, 1, 0, 0) == CP_OPEN, "player 1 joining with B does not cancel when the reported count stays at one");
+    CHECK(cp_step(&q, 1, 0, 0, 0, 0, 0) == CP_OPEN && cp_step(&q, 1, 0, 0, 1, 0, 0) == CP_SETTLE && !q.ok, "a fresh B after joining cancels");
+
     cp_open(&q, 2, 4, 2, 0, 0);
     CHECK(cp_step(&q, 2, 2, 0, 0, 1, 0) == CP_SETTLE && q.ok, "Return with the minimum in: done");
 

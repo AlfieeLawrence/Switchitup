@@ -480,6 +480,8 @@ final class SwitchLibraryStore: ObservableObject {
             let res = resolveExternalURL(for: &records[i], keepOpen: false)
             if res.bookmarkUpdated { recordsDirty = true }
             let extURL = res.url
+            let scoped = extURL?.startAccessingSecurityScopedResource() ?? false
+            defer { if scoped { extURL?.stopAccessingSecurityScopedResource() } }
             let connected = (extURL != nil) && Self.folderHasRomFS(extURL!)
             let localDir = Self.externalCacheRootURL.appendingPathComponent(records[i].titleID, isDirectory: true)
             let iconName = records[i].iconFileName ?? "icon.png"
@@ -759,8 +761,8 @@ final class SwitchLibraryStore: ObservableObject {
         statusBanner = "Added \(man.name) from external drive\(extra)"
         reload()
         SwitchDiagnostics.record("External link: library reloaded")
-        if isAppFrameworksWritable, let linked = games.first(where: { $0.titleID.caseInsensitiveCompare(man.title_id) == .orderedSame }) {
-            _ = try? stageGameCodeIntoAppBundle(linked)
+        if let linked = games.first(where: { $0.isExternal && $0.titleID.caseInsensitiveCompare(man.title_id) == .orderedSame }) {
+            stageAutomaticallyIfMissing(linked)
         }
     }
 
@@ -864,6 +866,14 @@ final class SwitchLibraryStore: ObservableObject {
         let key = "sw.bundle_stage.\(pkg.titleID.uppercased())"
         let recorded = UserDefaults.standard.string(forKey: key)
         if let rec = recorded, let cur = localDylibFingerprint(at: localDylib), rec != cur {
+            let otherCopies = games.filter {
+                $0.titleID.caseInsensitiveCompare(pkg.titleID) == .orderedSame && $0.directoryURL != pkg.directoryURL
+            }.map { $0.directoryURL.appendingPathComponent("code/game.dylib") }
+            if SwitchStagedGameCode.matchesRecordedSource(
+                at: localDylib, recorded: rec, candidates: otherCopies, fingerprint: localDylibFingerprint
+            ) {
+                return .bundledUpToDate
+            }
             return .bundledOutdated
         }
         return .bundledUpToDate
@@ -902,10 +912,21 @@ final class SwitchLibraryStore: ObservableObject {
         return dst
     }
 
-    func removeBundledGameCode(forTitleID titleID: String) {
-        guard let dst = bundledFrameworkURL(forTitleID: titleID) else { return }
-        try? FileManager.default.removeItem(at: dst)
-        UserDefaults.standard.removeObject(forKey: "sw.bundle_stage.\(titleID.uppercased())")
+    private func stageAutomaticallyIfMissing(_ pkg: SwitchGamePackage) {
+        guard isAppFrameworksWritable, let dst = bundledFrameworkURL(forTitleID: pkg.titleID) else { return }
+        do {
+            let staged = try SwitchStagedGameCode.stageAutomatically(at: dst) {
+                _ = try stageGameCodeIntoAppBundle(pkg)
+            }
+            if staged {
+                statusBanner = (statusBanner ?? "") + " Game code was staged; Force Sign Switchitup in FlekDeck before playing."
+            } else if bundleCodeStatus(for: pkg) == .bundledOutdated {
+                statusBanner = (statusBanner ?? "") + " Existing staged code was kept. If this is a different game version, stage its code and Force Sign in FlekDeck before playing."
+            }
+        } catch {
+            SwitchDiagnostics.record("Automatic game-code staging failed", error: error)
+            statusBanner = (statusBanner ?? "") + " Could not stage game code: \(error.localizedDescription)"
+        }
     }
 
     func stageAllGameCodeIntoAppBundle() -> (staged: Int, upToDate: Int, failed: [String]) {
@@ -929,7 +950,18 @@ final class SwitchLibraryStore: ObservableObject {
     /// only removes the library entry and its small local cache. Saves are ALWAYS preserved.
     func removeGameFromLibrary(_ pkg: SwitchGamePackage) {
         let fm = FileManager.default
-        removeBundledGameCode(forTitleID: pkg.titleID)
+        var stagingWarning: String?
+        if let dst = bundledFrameworkURL(forTitleID: pkg.titleID) {
+            let remainingTitleIDs = games.filter { $0.id != pkg.id }.map(\.titleID)
+            do {
+                if try SwitchStagedGameCode.removeIfUnused(at: dst, titleID: pkg.titleID, remainingTitleIDs: remainingTitleIDs) {
+                    UserDefaults.standard.removeObject(forKey: "sw.bundle_stage.\(pkg.titleID.uppercased())")
+                }
+            } catch {
+                SwitchDiagnostics.record("Staged game-code removal failed", error: error)
+                stagingWarning = " Staged game code could not be removed: \(error.localizedDescription)"
+            }
+        }
         if pkg.isExternal {
             if let open = activeExternalScopes.removeValue(forKey: pkg.titleID) {
                 open.stopAccessingSecurityScopedResource()
@@ -945,6 +977,9 @@ final class SwitchLibraryStore: ObservableObject {
                 try? fm.removeItem(at: pkg.directoryURL)
             }
             statusBanner = "Removed internal copy of \(pkg.name). Saves were preserved."
+        }
+        if let warning = stagingWarning {
+            statusBanner = (statusBanner ?? "") + warning
         }
         reload()
     }
@@ -1036,8 +1071,8 @@ final class SwitchLibraryStore: ObservableObject {
         let ver = man.version ?? "1.0.0"
         statusBanner = "Imported \(man.name) (Ver. \(ver)) to iPad storage."
         reload()
-        if isAppFrameworksWritable, let imported = games.first(where: { $0.titleID.caseInsensitiveCompare(man.title_id) == .orderedSame }) {
-            _ = try? stageGameCodeIntoAppBundle(imported)
+        if let imported = games.first(where: { $0.storageKind == .internalStorage && $0.titleID.caseInsensitiveCompare(man.title_id) == .orderedSame }) {
+            stageAutomaticallyIfMissing(imported)
         }
     }
 

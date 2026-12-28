@@ -33,6 +33,7 @@ void dm_audren_pause(int on);
 void dm_gfx_suspend_memtrim(void);
 void dm_gfx_refresh_ram_limit(void);
 void dm_gamepad_inactive(void);
+void dm_gamepad_cancel_prompt(void);
 #import "DmLayout.h"
 #import "DmGameMenu.h"
 #import "SwitchitupRuntime.h"
@@ -1510,6 +1511,7 @@ static void front_ios_quit_impl(bool relaunch) {
     if (atomic_exchange(&g_quit_started, 1)) return;
     atomic_store(&g_quit_relaunch, (relaunch && sw_can_relaunch_app()) ? 1 : 0);
     uint64_t gen = atomic_load(&g_quit_gen);
+    dm_gamepad_cancel_prompt();
     dm_gamepad_reset();
     if (!dm_oe_request_exit(ios_quit_after_unlock)) {
         status_toast(relaunch ? @"Closing software…" : @"Quitting…", @"rectangle.portrait.and.arrow.right", 0, 0);
@@ -1593,6 +1595,7 @@ void front_ios_return_to_menu(void) {
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_ios_return_to_menu(); }); return; }
     if (!g_root || !g_root.game) return;
     if (sw_game_is_suspended()) return;
+    dm_gamepad_cancel_prompt();
 #ifdef SWITCHITUP_DIAGNOSTIC
     switch_perf_reset();
 #endif
