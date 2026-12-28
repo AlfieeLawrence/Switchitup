@@ -24,6 +24,7 @@ targets:
         compilerFlags: "-Dmain=dm_main"
     dependencies:
       - sdk: Photos.framework
+      - sdk: Security.framework
     postBuildScripts:
       - name: Copy game resources
         script: /bin/bash "${SRCROOT}/tools/stage_resources.sh"
@@ -98,11 +99,3 @@ targets:
 schemes:
   ${DM_SCHEME_NAME}:
     build:
-      targets:
-        DmIOS: all
-    run:
-      config: Release
-    profile:
-      config: Release
-    archive:
-      config: Release

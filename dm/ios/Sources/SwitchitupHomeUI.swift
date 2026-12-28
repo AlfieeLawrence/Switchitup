@@ -62,6 +62,12 @@ struct SwitchitupRootView: View {
     @State private var storageBanner: String?
     @State private var showPowerMenu: Bool = false
     @State private var launchError: String?
+    @State private var launchErrorPkg: SwitchGamePackage? = nil
+    @State private var pickingP12File = false
+    @State private var pickingProvisionFile = false
+    @State private var pendingP12Data: Data? = nil
+    @State private var pendingSignAfterImportPkg: SwitchGamePackage? = nil
+    @State private var signerRefreshTick: Int = 0
     @State private var userPickerPkg: SwitchGamePackage?
     @State private var controllersScrollIdx: Int = 0
     @State private var editingPadStyle: SwitchPadStyle? = nil
@@ -75,11 +81,12 @@ struct SwitchitupRootView: View {
 
     private var anyFolderPickerOpen: Bool {
         pickingPackageFolder || pickingExternalPackageFolder || pickingReconnectFolder || pickingMoveDestination
+            || pickingP12File || pickingProvisionFile
     }
 
     private var hasModalOverlay: Bool {
         showPowerMenu || userPickerPkg != nil || editingPadStyle != nil || showMenuKeyboard
-            || showImportChoice || showConfirmDialog || library.moveProgress.active
+            || showImportChoice || showConfirmDialog || library.moveProgress.active || launchError != nil
     }
 
     private var activeSuspendedTitleID: String? {
@@ -199,6 +206,27 @@ struct SwitchitupRootView: View {
                 )
                 .transition(.opacity)
             }
+            if let errMsg = launchError {
+                SwitchLaunchErrorOverlay(
+                    message: errMsg,
+                    canForceSign: launchErrorPkg != nil && !(launchErrorPkg?.isLegacyEmbedded ?? true),
+                    hasCert: sw_signer_has_certificate(),
+                    pad: pad,
+                    onClose: {
+                        launchError = nil
+                        launchErrorPkg = nil
+                    },
+                    onForceSignAndRetry: {
+                        let target = launchErrorPkg
+                        launchError = nil
+                        launchErrorPkg = nil
+                        if let pkg = target {
+                            forceSignGame(pkg, retryLaunch: true)
+                        }
+                    }
+                )
+                .transition(.opacity)
+            }
         }
         .preferredColorScheme(themeMode == "dark" ? .dark : (themeMode == "light" ? .light : nil))
         .foregroundStyle(SwitchTheme.ink)
@@ -231,6 +259,8 @@ struct SwitchitupRootView: View {
                     pickingExternalPackageFolder = false
                     pickingReconnectFolder = false
                     pickingMoveDestination = false
+                    pickingP12File = false
+                    pickingProvisionFile = false
                 }
             } else {
                 SwitchImportBrowser.hideCancel()
@@ -291,10 +321,40 @@ struct SwitchitupRootView: View {
                 for u in urls { amiibo.importBin(from: u) }
             }
         }
-        .alert("Could Not Launch Game", isPresented: Binding(get: { launchError != nil }, set: { if !$0 { launchError = nil } })) {
-            Button("OK", role: .cancel) { launchError = nil }
-        } message: {
-            Text(launchError ?? "")
+        .fileImporter(isPresented: $pickingP12File, allowedContentTypes: [.pkcs12, .data], allowsMultipleSelection: false) { res in
+            if case .success(let urls) = res, let url = urls.first {
+                let scoped = url.startAccessingSecurityScopedResource()
+                let data = try? Data(contentsOf: url)
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                guard let p12Bytes = data, !p12Bytes.isEmpty else {
+                    storageBanner = "Could not read the selected .p12 certificate file."
+                    return
+                }
+                pendingP12Data = p12Bytes
+                kbdTitle = "Certificate Password"
+                kbdSubtitle = "Enter the password for \(url.lastPathComponent) (leave blank if none). Stored securely in iOS Keychain."
+                kbdPlaceholder = "Password"
+                kbdInitial = ""
+                kbdOnDone = { pwd in
+                    importPendingP12(password: pwd)
+                }
+                showMenuKeyboard = true
+            }
+        }
+        .fileImporter(isPresented: $pickingProvisionFile, allowedContentTypes: [.data], allowsMultipleSelection: false) { res in
+            if case .success(let urls) = res, let url = urls.first {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                var sumBuf = [CChar](repeating: 0, count: 256)
+                var errBuf = [CChar](repeating: 0, count: 256)
+                let ok = sw_signer_import_provision(url.path, &sumBuf, sumBuf.count, &errBuf, errBuf.count)
+                signerRefreshTick += 1
+                if ok != 0 {
+                    storageBanner = "Provisioning profile saved to Keychain: \(String(cString: sumBuf))"
+                } else {
+                    storageBanner = "Could not import provisioning profile: \(String(cString: errBuf))"
+                }
+            }
         }
     }
 
@@ -545,6 +605,7 @@ struct SwitchitupRootView: View {
         case playOrResume
         case reconnectExternal
         case openSettings
+        case forceSign
         case moveGame
         case toggleExternalCache
         case openAmiibo
@@ -560,6 +621,7 @@ struct SwitchitupRootView: View {
         }
         list.append(.openSettings)
         if !pkg.isLegacyEmbedded {
+            list.append(.forceSign)
             list.append(.moveGame)
         }
         if pkg.isExternal {
@@ -585,6 +647,8 @@ struct SwitchitupRootView: View {
             pickingReconnectFolder = true
         case .openSettings:
             screen = .settings(titleID: pkg.titleID, category: .performance, returnToGame: pkg)
+        case .forceSign:
+            forceSignGame(pkg, retryLaunch: false)
         case .moveGame:
             if isSuspended || activeSuspendedTitleID != nil {
                 launchError = "Close the running game first before moving it."
@@ -776,6 +840,30 @@ struct SwitchitupRootView: View {
             }
             .buttonStyle(.plain)
 
+        case .forceSign:
+            let dylibPath = pkg.directoryURL.appendingPathComponent("code/game.dylib").path
+            let alreadySigned = sw_signer_is_signed_for_current_cert(dylibPath, pkg.titleID)
+            let _ = signerRefreshTick
+            Button { triggerGameDetailAction(action, pkg: pkg) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: alreadySigned ? "checkmark.seal.fill" : "signature")
+                        .foregroundStyle(alreadySigned ? SwitchTheme.mint : SwitchTheme.cyanDeep)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(alreadySigned ? "Force Sign Game Code (Signed ✓)" : "Force Sign Game Code (FlekDeck / JIT-less)")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(SwitchTheme.ink)
+                        Text(sw_signer_has_certificate()
+                             ? (alreadySigned ? "Signed with your current certificate. Press A to re-sign." : "Signs the small local game.dylib with your Keychain certificate.")
+                             : "Import your .p12 certificate first to sign game code in-app.")
+                            .font(.caption).foregroundStyle(SwitchTheme.muted)
+                    }
+                    Spacer()
+                }
+                .padding(13)
+                .background(SwitchTheme.surfaceAlt, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(focused ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+            }
+            .buttonStyle(.plain)
+
         case .moveGame:
             Button { triggerGameDetailAction(action, pkg: pkg) } label: {
                 Label(
@@ -885,6 +973,76 @@ struct SwitchitupRootView: View {
         userPickerPkg = pkg
     }
 
+    private func importPendingP12(password: String) {
+        guard let bytes = pendingP12Data else { return }
+        pendingP12Data = nil
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("sw_import_\(UUID().uuidString).p12")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        do {
+            try bytes.write(to: tmp, options: .atomic)
+        } catch {
+            storageBanner = "Could not stage .p12 file: \(error.localizedDescription)"
+            return
+        }
+        var sumBuf = [CChar](repeating: 0, count: 256)
+        var errBuf = [CChar](repeating: 0, count: 256)
+        let ok = sw_signer_import_p12(tmp.path, password, &sumBuf, sumBuf.count, &errBuf, errBuf.count)
+        signerRefreshTick += 1
+        if ok != 0 {
+            let msg = "Signing certificate saved to iOS Keychain: \(String(cString: sumBuf))"
+            storageBanner = msg
+            library.statusBanner = msg
+            if let pkg = pendingSignAfterImportPkg {
+                pendingSignAfterImportPkg = nil
+                forceSignGame(pkg, retryLaunch: false)
+            }
+        } else {
+            let err = String(cString: errBuf)
+            storageBanner = "Certificate import failed: \(err)"
+            launchError = "Certificate import failed: \(err)"
+            pendingSignAfterImportPkg = nil
+        }
+    }
+
+    private func forceSignGame(_ pkg: SwitchGamePackage, retryLaunch: Bool) {
+        if activeSuspendedTitleID == pkg.titleID {
+            launchError = "Close the running game first before signing its game code."
+            return
+        }
+        if !sw_signer_has_certificate() {
+            pendingSignAfterImportPkg = pkg
+            pickingP12File = true
+            return
+        }
+        let dylibURL: URL
+        if pkg.isExternal {
+            // Always sign ONLY the local container copy of code/game.dylib (never touch external drive)
+            if library.ensureExternalReadyForLaunch(pkg) == nil && !FileManager.default.fileExists(atPath: pkg.directoryURL.appendingPathComponent("code/game.dylib").path) {
+                launchError = "External drive is not connected and no local game.dylib copy exists yet. Connect the drive first."
+                return
+            }
+            dylibURL = pkg.directoryURL.appendingPathComponent("code/game.dylib")
+        } else {
+            dylibURL = pkg.directoryURL.appendingPathComponent("code/game.dylib")
+        }
+        guard FileManager.default.fileExists(atPath: dylibURL.path) else {
+            launchError = "No code/game.dylib found for \(pkg.name)."
+            return
+        }
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let ok = sw_signer_sign_dylib(dylibURL.path, pkg.titleID, &errBuf, errBuf.count)
+        signerRefreshTick += 1
+        if ok != 0 {
+            library.statusBanner = "Signed \(pkg.name) (code/game.dylib) with your certificate."
+            if retryLaunch {
+                launchOrResume(pkg)
+            }
+        } else {
+            launchErrorPkg = pkg
+            launchError = "Force Sign failed (original game.dylib preserved): \(String(cString: errBuf))"
+        }
+    }
+
     private func launchOrResume(_ pkg: SwitchGamePackage) {
         library.recordGamePlayed(pkg.titleID)
         let prefs = SwitchGamePrefs.load(for: pkg.titleID)
@@ -941,6 +1099,7 @@ struct SwitchitupRootView: View {
             // Re-attach UI on failure
             pad.start()
             controllers.startObserving()
+            launchErrorPkg = pkg
             launchError = String(cString: errBuf)
         }
     }
@@ -969,6 +1128,14 @@ struct SwitchitupRootView: View {
             onAddExternalPackage: { pickingExternalPackageFolder = true },
             onChooseSavesFolder: { pickingSavesFolder = true },
             onMoveSavesFolder: { pickingMoveSavesFolder = true },
+            onImportP12: { pickingP12File = true },
+            onImportProvision: { pickingProvisionFile = true },
+            onClearSigningCert: {
+                sw_signer_clear_credentials()
+                signerRefreshTick += 1
+                storageBanner = "Removed signing certificate and profile from iOS Keychain."
+            },
+            signerRefreshTick: signerRefreshTick,
             onOpenControllers: { screen = .controllers },
             onOpenKeyboard: { title, sub, placeholder, initial, done in
                 kbdTitle = title
@@ -1239,6 +1406,8 @@ struct SwitchitupRootView: View {
                 pickingExternalPackageFolder = false
                 pickingReconnectFolder = false
                 pickingMoveDestination = false
+                pickingP12File = false
+                pickingProvisionFile = false
                 SwitchImportBrowser.dismissPresentedPicker()
                 SwitchImportBrowser.hideCancel()
             }
@@ -1357,6 +1526,10 @@ private struct SwitchSettingsPane: View {
     let onAddExternalPackage: () -> Void
     let onChooseSavesFolder: () -> Void
     let onMoveSavesFolder: () -> Void
+    let onImportP12: () -> Void
+    let onImportProvision: () -> Void
+    let onClearSigningCert: () -> Void
+    let signerRefreshTick: Int
     let onOpenControllers: () -> Void
     let onOpenKeyboard: (_ title: String, _ subtitle: String, _ placeholder: String, _ initial: String, _ onDone: @escaping (String) -> Void) -> Void
     let isOverlayActive: Bool
@@ -1532,7 +1705,7 @@ private struct SwitchSettingsPane: View {
         case .memory: return 2
         case .localPlay: return 2
         case .controls: return 12
-        case .advanced: return 5
+        case .advanced: return 8
         }
     }
 
@@ -1735,7 +1908,10 @@ private struct SwitchSettingsPane: View {
             case 1: onMoveSavesFolder()
             case 2: onAddExternalPackage()
             case 3: onPickPackage()
-            case 4: resetToDefaults()
+            case 4: onImportP12()
+            case 5: onImportProvision()
+            case 6: onClearSigningCert()
+            case 7: resetToDefaults()
             default: break
             }
         }
@@ -2207,6 +2383,64 @@ private struct SwitchSettingsPane: View {
             .buttonStyle(.plain)
             .id("srow_3")
 
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                let _ = signerRefreshTick
+                let certSummary: String = {
+                    var buf = [CChar](repeating: 0, count: 256)
+                    sw_signer_cert_summary(&buf, buf.count)
+                    let str = String(cString: buf)
+                    return str.isEmpty ? "Not configured (import your .p12 to Force Sign game.dylib inside FlekDeck / LiveContainer)" : str
+                }()
+                Text("In-App Game Code Signing (iOS Keychain)").font(.headline)
+                Text(certSummary).font(.caption).foregroundStyle(SwitchTheme.muted)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 14))
+
+            Button(action: onImportP12) {
+                HStack {
+                    Label("Import Signing Certificate (.p12)…", systemImage: "key.fill")
+                        .font(.subheadline.weight(.bold)).foregroundStyle(.white)
+                    Spacer()
+                }
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .background(SwitchTheme.cyan, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 4 ? SwitchTheme.ink : Color.clear, lineWidth: 3))
+            }
+            .buttonStyle(.plain)
+            .id("srow_4")
+
+            Button(action: onImportProvision) {
+                HStack {
+                    Label("Import Provisioning Profile (.mobileprovision, Optional)…", systemImage: "doc.badge.gearshape")
+                        .font(.subheadline.weight(.bold)).foregroundStyle(SwitchTheme.ink)
+                    Spacer()
+                }
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .background(SwitchTheme.surfaceAlt, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 5 ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focusInDetail && focusedRow == 5 ? 3 : 1))
+            }
+            .buttonStyle(.plain)
+            .id("srow_5")
+
+            Button(action: onClearSigningCert) {
+                HStack {
+                    Label("Remove Stored Signing Certificate", systemImage: "trash")
+                        .font(.subheadline.weight(.bold)).foregroundStyle(SwitchTheme.coral)
+                    Spacer()
+                }
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .background(SwitchTheme.coral.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 6 ? SwitchTheme.coral : SwitchTheme.coral.opacity(0.35), lineWidth: focusInDetail && focusedRow == 6 ? 3 : 1))
+            }
+            .buttonStyle(.plain)
+            .id("srow_6")
+
+            Divider()
+
             Button(action: resetToDefaults) {
                 HStack {
                     Label("Reset Game Settings to Tested Defaults", systemImage: "arrow.counterclockwise")
@@ -2216,10 +2450,10 @@ private struct SwitchSettingsPane: View {
                 }
                 .padding(.horizontal, 18).padding(.vertical, 12)
                 .background(SwitchTheme.coral, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 4 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 7 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
             }
             .buttonStyle(.plain)
-            .id("srow_4")
+            .id("srow_7")
         }
     }
 
@@ -2888,6 +3122,73 @@ private struct SwitchMoveProgressOverlay: View {
         .onReceive(pad.commands) { cmd in
             if progress.canCancel && (cmd == .back || cmd == .confirm) {
                 onCancel()
+            }
+        }
+    }
+}
+
+
+// MARK: - Controller-Navigable Launch Error Overlay (with Force Sign & Retry)
+
+private struct SwitchLaunchErrorOverlay: View {
+    let message: String
+    let canForceSign: Bool
+    let hasCert: Bool
+    @ObservedObject var pad: SwitchitupPadNavigator
+    let onClose: () -> Void
+    let onForceSignAndRetry: () -> Void
+
+    @State private var focusedBtn: Int = 0   // 0 = Force Sign (when available), 1 = Close (B)
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.6).ignoresSafeArea().onTapGesture { onClose() }
+            VStack(spacing: 18) {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title2).foregroundStyle(SwitchTheme.amber)
+                    Text("Could Not Launch Game")
+                        .font(.system(.title2, design: .rounded).weight(.bold))
+                }
+                Text(message)
+                    .font(.subheadline).foregroundStyle(SwitchTheme.muted)
+                    .multilineTextAlignment(.center)
+                HStack(spacing: 14) {
+                    if canForceSign {
+                        Button(action: onForceSignAndRetry) {
+                            Label(hasCert ? "Force Sign & Retry" : "Import .p12 & Sign", systemImage: "signature")
+                                .font(.headline.weight(.bold)).foregroundStyle(.white)
+                                .frame(maxWidth: .infinity).padding(.vertical, 13)
+                                .background(SwitchTheme.cyan, in: Capsule())
+                                .overlay(Capsule().stroke(focusedBtn == 0 ? SwitchTheme.ink : Color.clear, lineWidth: 3))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button(action: onClose) {
+                        Text("Close (B)")
+                            .font(.headline).foregroundStyle(SwitchTheme.ink)
+                            .frame(maxWidth: .infinity).padding(.vertical, 13)
+                            .background(SwitchTheme.surfaceAlt, in: Capsule())
+                            .overlay(Capsule().stroke((!canForceSign || focusedBtn == 1) ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(28)
+            .frame(maxWidth: 560)
+            .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).stroke(SwitchTheme.border, lineWidth: 1))
+            .shadow(color: .black.opacity(0.25), radius: 28, y: 12)
+        }
+        .onReceive(pad.commands) { cmd in
+            switch cmd {
+            case .back: onClose()
+            case .left, .up: if canForceSign { focusedBtn = 0 }
+            case .right, .down: focusedBtn = 1
+            case .confirm:
+                if canForceSign && focusedBtn == 0 { onForceSignAndRetry() }
+                else { onClose() }
+            default: break
             }
         }
     }

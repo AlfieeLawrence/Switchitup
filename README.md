@@ -94,3 +94,13 @@ On a game's first launch (when its pipeline cache is not yet ready), Switchitup 
 
 - **Wait (Recommended):** Finishes building the game's Metal 4 pipeline cache before frame 0 for the smoothest frame times.
 - **Play Now (X):** Starts gameplay immediately and continues building the remaining cache gently in the background on a single low-priority (`QOS_CLASS_BACKGROUND`) worker with pacing and memory-pressure checks. Completed cache files are saved periodically, so quitting early preserves progress and resumes on the next launch. Once the cache is ready, this screen is skipped automatically.
+
+---
+
+## In-App Force Sign (FlekDeck / LiveContainer JIT-less Mode)
+
+Because FlekDeck / LiveContainer re-signs `Switchitup.app` on install but not separate `code/game.dylib` binaries stored in `Documents/`, Switchitup includes native iOS `Security.framework` in-app code signing:
+
+1. Go to **Settings → Saves & Storage Location → Import Signing Certificate (.p12)…**, pick your own Apple signing `.p12` file, and enter its password (stored securely in the **iOS Keychain**; optional `.mobileprovision` also supported, and you can remove stored credentials at any time).
+2. Open any game's page and select **Force Sign Game Code** (or choose **Force Sign & Retry** directly from a launch error dialog).
+3. Switchitup atomically signs only the small local `code/game.dylib` (for external games, only the local copy in `Documents/ExternalCache/<TitleID>/` is signed — external drive files are never modified) and remembers the signed state so you only need to sign once per game update or certificate change.

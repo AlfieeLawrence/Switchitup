@@ -3,5 +3,6 @@
 #import "DmGameMenu.h"
 #import "DmRotation.h"
 #import "SwitchitupRuntime.h"
+#import "SwitchitupCodeSigner.h"
 #include "save_sync.h"
 int front_screen_max_fps(void);
