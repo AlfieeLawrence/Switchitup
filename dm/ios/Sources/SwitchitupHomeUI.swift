@@ -76,6 +76,7 @@ struct SwitchitupRootView: View {
     @State private var pickingProvisionFile = false
     @State private var pendingP12Data: Data? = nil
     @State private var pendingSignAfterImportPkg: SwitchGamePackage? = nil
+    @State private var pendingSignAfterImportRetry = false
     @State private var signerRefreshTick: Int = 0
     @State private var userPickerPkg: SwitchGamePackage?
     @State private var controllersScrollIdx: Int = 0
@@ -85,6 +86,7 @@ struct SwitchitupRootView: View {
     @State private var kbdSubtitle: String = ""
     @State private var kbdPlaceholder: String = ""
     @State private var kbdInitial: String = ""
+    @State private var kbdSecure = false
     @State private var kbdOnDone: ((String) -> Void)? = nil
     @State private var showMenuKeyboard: Bool = false
 
@@ -198,11 +200,17 @@ struct SwitchitupRootView: View {
                     placeholder: kbdPlaceholder,
                     initialText: kbdInitial,
                     maxChars: 128,
+                    secureEntry: kbdSecure,
                     pad: pad,
-                    onCancel: { showMenuKeyboard = false },
+                    onCancel: {
+                        showMenuKeyboard = false
+                        if kbdSecure { clearPendingSigningImport() }
+                        kbdOnDone = nil
+                    },
                     onDone: { val in
                         showMenuKeyboard = false
                         kbdOnDone?(val)
+                        kbdOnDone = nil
                     }
                 )
                 .transition(.opacity)
@@ -357,7 +365,7 @@ struct SwitchitupRootView: View {
         .onChange(of: anyFolderPickerOpen) { _, open in
             if open {
                 SwitchImportBrowser.watchBack {
-                    clearAllPickers()
+                    cancelPickers()
                 }
             } else {
                 SwitchImportBrowser.stopWatching()
@@ -365,14 +373,14 @@ struct SwitchitupRootView: View {
         }
         .sheet(isPresented: Binding(
             get: { anyFolderPickerOpen },
-            set: { if !$0 { clearAllPickers() } }
+            set: { if !$0 { cancelPickers() } }
         )) {
             SwitchDocumentPickerSheet(
                 contentTypes: activePickerContentTypes,
                 allowsMultiple: pickingAmiiboBin,
                 asCopy: pickingAmiiboBin || pickingP12File || pickingProvisionFile || pickingIconFromFiles,
                 onPick: { urls in handlePickedURLs(urls) },
-                onCancel: { clearAllPickers() }
+                onCancel: { cancelPickers() }
             )
             .ignoresSafeArea()
         }
@@ -424,6 +432,17 @@ struct SwitchitupRootView: View {
         pickingIconFromFiles = false
     }
 
+    private func clearPendingSigningImport() {
+        pendingP12Data = nil
+        pendingSignAfterImportPkg = nil
+        pendingSignAfterImportRetry = false
+    }
+
+    private func cancelPickers() {
+        if pickingP12File { clearPendingSigningImport() }
+        clearAllPickers()
+    }
+
     private var activePickerContentTypes: [UTType] {
         if pickingPackageFolder || pickingExternalPackageFolder || pickingReconnectFolder {
             // Allow BOTH folders (.swpkg/.swupd) AND items inside them (manifest.json, etc.) so iPadOS never greys out package contents.
@@ -454,7 +473,10 @@ struct SwitchitupRootView: View {
         let wasIcon = pickingIconFromFiles
         clearAllPickers()
 
-        guard let url = urls.first else { return }
+        guard let url = urls.first else {
+            if wasP12 { clearPendingSigningImport() }
+            return
+        }
         if wasPkg {
             library.importPackageFolder(from: url)
         } else if wasExt {
@@ -512,9 +534,11 @@ struct SwitchitupRootView: View {
                 kbdSubtitle = "Enter the password for \(url.lastPathComponent) (leave blank if none)."
                 kbdPlaceholder = "Password"
                 kbdInitial = ""
+                kbdSecure = true
                 kbdOnDone = { pwd in importPendingP12(password: pwd) }
                 showMenuKeyboard = true
             } else {
+                clearPendingSigningImport()
                 storageBanner = "Could not read .p12 file."
             }
         } else if wasProv {
@@ -1287,6 +1311,7 @@ struct SwitchitupRootView: View {
         do {
             try bytes.write(to: tmp, options: .atomic)
         } catch {
+            clearPendingSigningImport()
             storageBanner = "Could not stage .p12 file: \(error.localizedDescription)"
             return
         }
@@ -1299,14 +1324,16 @@ struct SwitchitupRootView: View {
             storageBanner = msg
             library.statusBanner = msg
             if let pkg = pendingSignAfterImportPkg {
+                let retry = pendingSignAfterImportRetry
                 pendingSignAfterImportPkg = nil
-                forceSignGame(pkg, retryLaunch: false)
+                pendingSignAfterImportRetry = false
+                forceSignGame(pkg, retryLaunch: retry)
             }
         } else {
             let err = String(cString: errBuf)
             storageBanner = "Certificate import failed: \(err)"
             launchError = "Certificate import failed: \(err)"
-            pendingSignAfterImportPkg = nil
+            clearPendingSigningImport()
         }
     }
 
@@ -1317,6 +1344,7 @@ struct SwitchitupRootView: View {
         }
         if !sw_signer_has_certificate() {
             pendingSignAfterImportPkg = pkg
+            pendingSignAfterImportRetry = retryLaunch
             pickingP12File = true
             return
         }
@@ -1462,6 +1490,10 @@ struct SwitchitupRootView: View {
                 }
             },
             onRefreshAllSignedGames: {
+                guard sw_active_title_id(nil, 0) == 0 else {
+                    storageBanner = "Close the suspended game before refreshing signatures."
+                    return
+                }
                 guard sw_signer_has_certificate() else {
                     storageBanner = "Import your renewed .p12 certificate first."
                     return
@@ -1470,7 +1502,10 @@ struct SwitchitupRootView: View {
                 var errs: [String] = []
                 for pkg in library.games where !pkg.isLegacyEmbedded {
                     let dylibPath = pkg.directoryURL.appendingPathComponent("code/game.dylib").path
-                    guard FileManager.default.fileExists(atPath: dylibPath) else { continue }
+                    guard FileManager.default.fileExists(atPath: dylibPath) else {
+                        errs.append("\(pkg.name): no local game code")
+                        continue
+                    }
                     var errBuf = [CChar](repeating: 0, count: 512)
                     if sw_signer_sign_dylib(dylibPath, pkg.titleID, &errBuf, errBuf.count) != 0 {
                         ok += 1
@@ -1499,6 +1534,7 @@ struct SwitchitupRootView: View {
                 kbdSubtitle = sub
                 kbdPlaceholder = placeholder
                 kbdInitial = initial
+                kbdSecure = false
                 kbdOnDone = done
                 showMenuKeyboard = true
             },
@@ -1776,7 +1812,9 @@ struct SwitchitupRootView: View {
         if case .home = cmd {
             userPickerPkg = nil
             editingPadStyle = nil
+            if showMenuKeyboard && kbdSecure { clearPendingSigningImport() }
             showMenuKeyboard = false
+            kbdOnDone = nil
             showPowerMenu = false
             screen = .home
             return

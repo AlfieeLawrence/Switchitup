@@ -6,6 +6,7 @@
 #include <mach-o/loader.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 __asm__(".linker_option \"-framework\", \"Security\"");
 
 static NSString *const kKeychainService = @"com.switchitup.codesigner";
+static NSString *const kAcctP12Bundle   = @"p12_bundle";
 static NSString *const kAcctP12Data     = @"p12_data";
 static NSString *const kAcctP12Pass     = @"p12_pass";
 static NSString *const kAcctProvision   = @"mobileprovision";
@@ -36,19 +38,16 @@ static BOOL kc_set(NSString *account, NSData *data) {
         (__bridge id)kSecAttrService: kKeychainService,
         (__bridge id)kSecAttrAccount: account,
     };
-    SecItemDelete((__bridge CFDictionaryRef)query);
-    if (!data) return YES;
-    NSDictionary *attrs = @{
-        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService: kKeychainService,
-        (__bridge id)kSecAttrAccount: account,
-        (__bridge id)kSecValueData: data,
-        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-    };
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query,
+                                    (__bridge CFDictionaryRef)@{(__bridge id)kSecValueData: data});
+    if (status != errSecItemNotFound) return status == errSecSuccess;
+    NSMutableDictionary *attrs = [query mutableCopy];
+    attrs[(__bridge id)kSecValueData] = data;
+    attrs[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
     return SecItemAdd((__bridge CFDictionaryRef)attrs, NULL) == errSecSuccess;
 }
 
-static NSData *kc_get(NSString *account) {
+static NSData *kc_get_status(NSString *account, OSStatus *statusOut) {
     NSDictionary *query = @{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrService: kKeychainService,
@@ -58,9 +57,12 @@ static NSData *kc_get(NSString *account) {
     };
     CFTypeRef out = NULL;
     OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)query, &out);
+    if (statusOut) *statusOut = st;
     if (st != errSecSuccess || !out) return nil;
     return (__bridge_transfer NSData *)out;
 }
+
+static NSData *kc_get(NSString *account) { return kc_get_status(account, NULL); }
 
 static void kc_delete(NSString *account) {
     NSDictionary *query = @{
@@ -68,7 +70,29 @@ static void kc_delete(NSString *account) {
         (__bridge id)kSecAttrService: kKeychainService,
         (__bridge id)kSecAttrAccount: account,
     };
-    SecItemDelete((__bridge CFDictionaryRef)query);
+    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
+    if (status != errSecSuccess && status != errSecItemNotFound)
+        fprintf(stderr, "[RED] signer: Keychain removal failed (OSStatus %d)\n", (int)status);
+}
+
+static BOOL stored_p12(NSData **dataOut, NSData **passwordOut) {
+    OSStatus status = errSecSuccess;
+    NSData *bundle = kc_get_status(kAcctP12Bundle, &status);
+    if (bundle) {
+        id value = [NSPropertyListSerialization propertyListWithData:bundle options:NSPropertyListImmutable format:nil error:nil];
+        if (![value isKindOfClass:NSDictionary.class]) return NO;
+        NSData *data = value[@"data"], *password = value[@"password"];
+        if (![data isKindOfClass:NSData.class] || ![password isKindOfClass:NSData.class]) return NO;
+        if (dataOut) *dataOut = data;
+        if (passwordOut) *passwordOut = password;
+        return data.length > 0;
+    }
+    if (status != errSecItemNotFound) return NO;
+    NSData *data = kc_get(kAcctP12Data);
+    NSData *password = kc_get(kAcctP12Pass);
+    if (dataOut) *dataOut = data;
+    if (passwordOut) *passwordOut = password;
+    return data.length > 0 && password != nil;
 }
 
 // MARK: - Minimal ASN.1 DER Builder & X.509 Parser
@@ -316,10 +340,14 @@ int sw_signer_import_p12(const char *p12_path, const char *password,
         return 0;
     }
     if (ident) CFRelease(ident);
-    if (!kc_set(kAcctP12Data, data) || !kc_set(kAcctP12Pass, [pwd dataUsingEncoding:NSUTF8StringEncoding])) {
+    NSData *bundle = [NSPropertyListSerialization dataWithPropertyList:@{@"data": data, @"password": [pwd dataUsingEncoding:NSUTF8StringEncoding]}
+                                                                 format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    if (!bundle || !kc_set(kAcctP12Bundle, bundle)) {
         set_str(err_out, err_cap, @"Could not save certificate to iOS Keychain.");
         return 0;
     }
+    kc_delete(kAcctP12Data);
+    kc_delete(kAcctP12Pass);
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     NSMutableString *summaryM = [NSMutableString stringWithString:(cn ?: @"Certificate")];
     if (team.length) [summaryM appendFormat:@" (Team %@)", team];
@@ -327,6 +355,7 @@ int sw_signer_import_p12(const char *p12_path, const char *password,
     NSString *summary = [summaryM copy];
     [ud setObject:summary forKey:kPrefSummary];
     if (team.length) [ud setObject:team forKey:kPrefTeamID];
+    else [ud removeObjectForKey:kPrefTeamID];
     [ud setObject:thumb forKey:kPrefThumbprint];
     set_str(summary_out, summary_cap, summary);
     return 1;
@@ -376,6 +405,7 @@ int sw_signer_import_provision(const char *prov_path,
 void sw_signer_clear_credentials(void) {
     kc_delete(kAcctP12Data);
     kc_delete(kAcctP12Pass);
+    kc_delete(kAcctP12Bundle);
     kc_delete(kAcctProvision);
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     [ud removeObjectForKey:kPrefSummary];
@@ -385,7 +415,7 @@ void sw_signer_clear_credentials(void) {
 }
 
 bool sw_signer_has_certificate(void) {
-    return kc_get(kAcctP12Data).length > 0;
+    return stored_p12(NULL, NULL);
 }
 
 static NSString *read_app_signing_team_id(void) {
@@ -672,10 +702,9 @@ static NSData *build_cms_signature(SecIdentityRef identity,
 
 int sw_signer_sign_dylib(const char *dylib_path, const char *title_id, char *err_out, size_t err_cap) {
     if (!dylib_path || !*dylib_path) { set_str(err_out, err_cap, @"Invalid dylib path."); return 0; }
-    NSData *p12Data = kc_get(kAcctP12Data);
-    NSData *pwdData = kc_get(kAcctP12Pass);
-    if (!p12Data.length) {
-        set_str(err_out, err_cap, @"No signing certificate imported yet. Go to Settings -> Saves & Storage Location -> Import Signing Certificate (.p12).");
+    NSData *p12Data = nil, *pwdData = nil;
+    if (!stored_p12(&p12Data, &pwdData)) {
+        set_str(err_out, err_cap, @"No usable signing certificate was found, or the Keychain is unavailable. Unlock the device or import a certificate in Settings.");
         return 0;
     }
     NSString *pwd = pwdData ? [[NSString alloc] initWithData:pwdData encoding:NSUTF8StringEncoding] : @"";

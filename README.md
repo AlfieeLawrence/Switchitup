@@ -118,8 +118,8 @@ On a game's first launch (when its pipeline cache is not yet ready), Switchitup 
 FlekDeck / LiveContainer re-signs `Switchitup.app` and everything inside `Switchitup.app/Frameworks/` automatically on import, but does not re-sign separate `code/game.dylib` files stored in `Documents/`:
 
 1. **Recommended — No Certificate Needed (FlekDeck Auto-Sign):**
-   - In the Windows PC Panel, click **Bundle Code into IPA (FlekDeck)** (or run `python3 scripts/bundle_game_code_ipa.py --ipa Switchitup.ipa --out Switchitup-with-games.ipa <TitleID>.swpkg`).
-   - In ~2 seconds (no rebuild), this embeds ONLY the small `code/game.dylib` into `Switchitup.app/Frameworks/swgame_<TitleID>.dylib`.
-   - Re-import the IPA into FlekDeck — FlekDeck signs `swgame_<TitleID>.dylib` automatically! Your large `romfs.img`, `msl/`, saves, and pipeline caches (on iPad or external USB/microSD drive) stay completely untouched.
+   - In Switchitup, open **Settings → Saves & Storage Location → Stage All Game Code for FlekDeck Force Sign**.
+   - Return to FlekDeck, long-press Switchitup and choose **Force Sign**. This signs the app and staged game code together; the original IPA stays game-free.
 2. **Optional — In-App Force Sign (if you have your own `.p12` certificate):**
    - Go to **Settings → Saves & Storage Location → Import Signing Certificate (.p12)…**, enter its password (stored securely in the **iOS Keychain**), and select **Force Sign Game Code** on any game's page (or **Force Sign & Retry** on a launch error).
+   - To refresh game-code signatures, close any suspended game, import your renewed certificate, then choose **Refresh All Signed Games**. Refreshing game code does not renew the app itself: refresh or reinstall the app through your signing provider if its signature has expired.

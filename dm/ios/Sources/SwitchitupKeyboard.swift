@@ -10,6 +10,7 @@ struct SwitchOnScreenKeyboardOverlay: View {
     let subtitle: String
     let placeholder: String
     let maxChars: Int
+    let secureEntry: Bool
     @ObservedObject var pad: SwitchitupPadNavigator
     let onCancel: () -> Void
     let onDone: (String) -> Void
@@ -26,6 +27,7 @@ struct SwitchOnScreenKeyboardOverlay: View {
         placeholder: String = "",
         initialText: String = "",
         maxChars: Int = 128,
+        secureEntry: Bool = false,
         pad: SwitchitupPadNavigator,
         onCancel: @escaping () -> Void,
         onDone: @escaping (String) -> Void
@@ -34,6 +36,7 @@ struct SwitchOnScreenKeyboardOverlay: View {
         self.subtitle = subtitle
         self.placeholder = placeholder
         self.maxChars = maxChars > 0 ? maxChars : 128
+        self.secureEntry = secureEntry
         self.pad = pad
         self.onCancel = onCancel
         self.onDone = onDone
@@ -91,12 +94,21 @@ struct SwitchOnScreenKeyboardOverlay: View {
                         .foregroundStyle(SwitchTheme.muted)
                 }
 
-                // Live text display box (no system UITextField -> never pops up system keyboard)
+                // Passwords also support the system keyboard for characters outside the controller grid.
                 HStack {
-                    Text(text.isEmpty ? (placeholder.isEmpty ? "Use controller or touch to type…" : placeholder) : text + "│")
-                        .font(.system(.title3, design: .monospaced).weight(.semibold))
-                        .foregroundStyle(text.isEmpty ? SwitchTheme.muted : SwitchTheme.ink)
-                        .lineLimit(1)
+                    if secureEntry {
+                        SecureField(placeholder, text: $text)
+                            .textContentType(.password)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityLabel(title)
+                            .onSubmit { onDone(text) }
+                    } else {
+                        Text(text.isEmpty ? (placeholder.isEmpty ? "Use controller or touch to type…" : placeholder) : text + "│")
+                            .font(.system(.title3, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(text.isEmpty ? SwitchTheme.muted : SwitchTheme.ink)
+                            .lineLimit(1)
+                    }
                     Spacer()
                 }
                 .padding(.horizontal, 16)
