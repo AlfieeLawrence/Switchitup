@@ -694,7 +694,20 @@ static void front_bg_bar_tick(void) {
         } else if (qstate == 2) {
             float frac = qtotal > 0 ? MIN(1.0f, MAX(0.0f, (float)qdone / (float)qtotal)) : 0;
             g_bg_bar.progressTintColor = amber;
-            g_bg_bar_label.text = [NSString stringWithFormat:@"%@ • Paused (low RAM)", displayName];
+            g_bg_bar_label.text = qtotal > 0
+                ? [NSString stringWithFormat:@"%@ • Paused (low RAM) %ld/%ld", displayName, qdone, qtotal]
+                : [NSString stringWithFormat:@"%@ • Paused (low RAM)", displayName];
+            g_bg_bar_pct.text = qtotal > 0 ? [NSString stringWithFormat:@"%d%%", (int)(frac * 100.0f)] : @"";
+            g_bg_bar.progress = frac;
+        } else if (qstate == 5) {
+            g_bg_bar.progressTintColor = green;
+            g_bg_bar_label.text = [NSString stringWithFormat:@"Scanning %@…", displayName];
+            g_bg_bar_pct.text = @"";
+            g_bg_bar.progress = 0;
+        } else if (qstate == 6) {
+            float frac = qtotal > 0 ? MIN(1.0f, MAX(0.0f, (float)qdone / (float)qtotal)) : 0;
+            g_bg_bar.progressTintColor = green;
+            g_bg_bar_label.text = [NSString stringWithFormat:@"Saving %@ • %ld / %ld", displayName, qdone, qtotal];
             g_bg_bar_pct.text = qtotal > 0 ? [NSString stringWithFormat:@"%d%%", (int)(frac * 100.0f)] : @"";
             g_bg_bar.progress = frac;
         } else {

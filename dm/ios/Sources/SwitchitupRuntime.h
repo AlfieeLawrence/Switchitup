@@ -123,12 +123,14 @@ void sw_shader_queue_start_ex(const char *title_id,
 void sw_shader_queue_start(const char *title_id, const char *msl_dir, const char *progress_dir);
 void sw_shader_queue_cancel(void);
 void sw_shader_queue_dismiss(void);
-// state: 0 idle, 1 running, 2 paused for memory, 3 done, 4 failed. Returns 1 while running or paused.
+// state: 0 idle, 1 compiling, 2 paused for memory, 3 done, 4 failed, 5 scanning, 6 saving archive.
+// Returns 1 while active (scanning, compiling, saving archive, or paused).
 int sw_shader_queue_progress(char *title_id, size_t cap, long *done, long *total, int *state);
 int sw_shader_queue_status(char *title_id, size_t tid_cap,
                            char *game_name, size_t name_cap,
                            char *err_out, size_t err_cap,
                            long *done, long *total, int *state);
+long sw_shader_queue_compiled(void);
 // Refresh the in-game bottom-centre shader progress bar immediately (front_ios.m).
 void front_ios_bg_bar_refresh(void);
 

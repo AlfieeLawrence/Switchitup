@@ -127,7 +127,7 @@ private struct InGameAmiiboRadialView: View {
 
                 if !store.activeTagName.isEmpty {
                     HStack(spacing: 12) {
-                        Text("On Reader: (store.activeTagName)")
+                        Text("On Reader: \(store.activeTagName)")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
                         Button("Remove Tag") {
@@ -187,7 +187,7 @@ private struct InGameAmiiboRadialView: View {
         guard !visibleFiles.isEmpty else { return }
         let file = visibleFiles[min(selectedIndex, visibleFiles.count - 1)]
         if store.tap(file) {
-            feedback = "Tapped (file.displayName)"
+            feedback = "Tapped \(file.displayName)"
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { close() }
         } else {
             feedback = store.note

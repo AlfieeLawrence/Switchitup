@@ -565,8 +565,14 @@ private final class GameSidebarView: UIView {
         let snap = SwitchShaderQueue.snapshot()
         if snap.isActive {
             let label = snap.gameName.isEmpty ? snap.titleID : snap.gameName
-            let pct = snap.total > 0 ? "\(snap.done) / \(snap.total)" : "Scanning…"
-            rows.append(SidebarRow(title: "Currently preparing \(label) (\(pct))", symbol: "", kind: .info))
+            let stage: String
+            switch snap.state {
+            case 2: stage = "Paused (low RAM) • \(snap.done) / \(snap.total)"
+            case 5: stage = "Scanning…"
+            case 6: stage = "Saving archive • \(snap.done) / \(snap.total)"
+            default: stage = snap.total > 0 ? "Compiling • \(snap.done) / \(snap.total)" : "Scanning…"
+            }
+            rows.append(SidebarRow(title: "Currently preparing \(label) (\(stage))", symbol: "", kind: .info))
             rows.append(SidebarRow(title: "Stop Background Preparation", symbol: "stop.circle", kind: .action, destructive: true, activate: { [weak self] in
                 SwitchShaderQueue.cancel()
                 self?.rebuild()

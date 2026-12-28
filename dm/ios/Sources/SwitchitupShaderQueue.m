@@ -16,7 +16,7 @@ extern int dm_bg_prepare_game_pso(const char *dm_dir,
                                   const _Atomic int *cancel_flag,
                                   int (*should_pause)(void),
                                   int (*is_game_active)(void),
-                                  void (*on_progress)(long done, long total, int state),
+                                  void (*on_progress)(long done, long total, long compiled, int state),
                                   char *err_out,
                                   size_t err_cap);
 
@@ -24,8 +24,8 @@ static NSMutableArray<NSDictionary *> *g_queue;
 static NSLock *g_lock;
 static _Atomic int g_running;
 static _Atomic int g_cancel;
-static _Atomic int g_state;   // 0 idle, 1 running, 2 paused for memory, 3 done, 4 failed
-static _Atomic long g_done, g_total;
+static _Atomic int g_state;   // 0 idle, 1 compiling, 2 paused for memory, 3 done, 4 failed, 5 scanning, 6 saving archive
+static _Atomic long g_done, g_total, g_compiled;
 static char g_tid[32];
 static char g_name[160];
 static char g_err[384];
@@ -48,9 +48,10 @@ static int game_is_actively_playing(void) {
     return sw_active_title_id(active, sizeof active) && !sw_game_is_suspended();
 }
 
-static void on_pso_progress(long done, long total, int state) {
+static void on_pso_progress(long done, long total, long compiled, int state) {
     atomic_store(&g_total, total);
     atomic_store(&g_done, done);
+    atomic_store(&g_compiled, compiled);
     atomic_store(&g_state, state);
 }
 
@@ -69,9 +70,10 @@ static void run_one(NSDictionary *job) {
 
     atomic_store(&g_done, 0);
     atomic_store(&g_total, 0);
-    atomic_store(&g_state, 1);
+    atomic_store(&g_compiled, 0);
+    atomic_store(&g_state, 5);
 
-    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+    pthread_set_qos_class_self_np(game_is_actively_playing() ? QOS_CLASS_BACKGROUND : QOS_CLASS_UTILITY, 0);
     char err_buf[384] = {0};
     int rc = dm_bg_prepare_game_pso(dm.fileSystemRepresentation,
                                     msl.fileSystemRepresentation,
@@ -97,7 +99,7 @@ static void run_one(NSDictionary *job) {
 
 static void pump(void) {
     if (atomic_exchange(&g_running, 1)) return;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         for (;;) {
             NSDictionary *job = nil;
             [g_lock lock];
@@ -130,7 +132,7 @@ void sw_shader_queue_start_ex(const char *title_id,
     [g_lock lock];
     BOOL dup = NO;
     int curState = atomic_load(&g_state);
-    if (g_tid[0] && !strcmp(g_tid, title_id) && (curState == 1 || curState == 2)) dup = YES;
+    if (g_tid[0] && !strcmp(g_tid, title_id) && (curState == 1 || curState == 2 || curState == 5 || curState == 6)) dup = YES;
     for (NSDictionary *q in g_queue) {
         if ([q[@"tid"] isEqualToString:tidStr]) { dup = YES; break; }
     }
@@ -142,7 +144,8 @@ void sw_shader_queue_start_ex(const char *title_id,
             g_err[0] = 0;
             atomic_store(&g_done, 0);
             atomic_store(&g_total, 0);
-            atomic_store(&g_state, 1);
+            atomic_store(&g_compiled, 0);
+            atomic_store(&g_state, 5);
         }
     }
     [g_lock unlock];
@@ -202,5 +205,9 @@ int sw_shader_queue_status(char *title_id, size_t tid_cap,
     if (done) *done = atomic_load(&g_done);
     if (total) *total = atomic_load(&g_total);
     if (state) *state = st;
-    return st == 1 || st == 2;
+    return st == 1 || st == 2 || st == 5 || st == 6;
+}
+
+long sw_shader_queue_compiled(void) {
+    return atomic_load(&g_compiled);
 }

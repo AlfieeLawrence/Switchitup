@@ -43623,6 +43623,9 @@ void mem_census(const char *why) { @autoreleasepool {
 // Isolated from the running game's process-wide state (g_shmap, g_msl_dir, g_arch_dir, g_ep, g_pre_*).
 // Uses only local Metal 4 compiler/serializer objects and a local romfs_img handle, while coordinating with g_ser_mu
 // so serialization never overlaps with a running game's Metal pipeline compiles (#2513).
+// When no game is actively playing, runs up to 4 parallel per-worker compilers at QOS_CLASS_UTILITY;
+// when a game is actively playing, automatically throttles to 1 QOS_CLASS_BACKGROUND worker.
+// State codes reported to on_progress: 1 = compiling, 2 = paused (low RAM), 3 = done, 5 = scanning, 6 = saving archive.
 // Returns: 0 = completed, 1 = cancelled, -1 = failed (reason written to err_out).
 int dm_bg_prepare_game_pso(const char *dm_dir,
                            const char *msl_dir,
@@ -43630,7 +43633,7 @@ int dm_bg_prepare_game_pso(const char *dm_dir,
                            const _Atomic int *cancel_flag,
                            int (*should_pause)(void),
                            int (*is_game_active)(void),
-                           void (*on_progress)(long done, long total, int state),
+                           void (*on_progress)(long done, long total, long compiled, int state),
                            char *err_out,
                            size_t err_cap) {
     @autoreleasepool {
@@ -43641,6 +43644,8 @@ int dm_bg_prepare_game_pso(const char *dm_dir,
             setErr(@"Invalid package or cache folder path.");
             return -1;
         }
+        if (on_progress) on_progress(0, 0, 0, 5);
+
         id<MTLDevice> dev = g_dev ?: MTLCreateSystemDefaultDevice();
         if (!dev) {
             setErr(@"Metal graphics device is unavailable.");
@@ -43691,6 +43696,7 @@ int dm_bg_prepare_game_pso(const char *dm_dir,
             return -1;
         }
         NSString *combinedTxt = [texts componentsJoinedByString:@"\n"];
+        if (on_progress) on_progress(0, total, 0, 5);
 
         // 3. Open target game's shader library folder or b-<DMSH_CHAIN>.img (streaming one entry at a time)
         NSString *chainFolder = [mslPath stringByAppendingPathComponent:[NSString stringWithFormat:@"b-%s", DMSH_CHAIN]];
@@ -43718,7 +43724,7 @@ int dm_bg_prepare_game_pso(const char *dm_dir,
         NSString *haveStamp = [NSString stringWithContentsOfFile:stampPath encoding:NSUTF8StringEncoding error:nil];
         if (haveStamp && [haveStamp hasPrefix:wantStamp] && [[haveStamp substringFromIndex:wantStamp.length] isEqualToString:@"libs\tall\n"]) {
             if (img) romfs_image_close(img);
-            if (on_progress) on_progress(total, total, 3);
+            if (on_progress) on_progress(total, total, 0, 3);
             return 0;
         }
 
@@ -43727,6 +43733,10 @@ int dm_bg_prepare_game_pso(const char *dm_dir,
         int nextSeq = 1;
         NSArray<NSString *> *archFiles = [fm contentsOfDirectoryAtPath:archDir error:nil] ?: @[];
         for (NSString *fn in archFiles) {
+            if (cancel_flag && atomic_load(cancel_flag)) {
+                if (img) romfs_image_close(img);
+                return 1;
+            }
             if ([fn hasSuffix:@".mtl4a.tmp"]) {
                 [fm removeItemAtPath:[archDir stringByAppendingPathComponent:fn] error:nil];
                 continue;
@@ -43745,210 +43755,306 @@ int dm_bg_prepare_game_pso(const char *dm_dir,
             }
         }
 
-        if (on_progress) on_progress(0, total, 1);
+        if (on_progress) on_progress(0, total, 0, 1);
 
-        // Local helpers (strictly scoped to this call; never mutate process globals)
-        NSData *(^readMslData)(NSString *) = ^NSData *(NSString *name) {
-            if (hasFolder) {
-                NSString *fp = [chainFolder stringByAppendingPathComponent:name];
-                NSData *d = [NSData dataWithContentsOfFile:fp];
-                if (d) return d;
-            }
-            if (img) {
-                const img_ent *e = msl_image_find(img, name.UTF8String);
-                if (e) {
-                    msl_map m;
-                    if (msl_image_map(img, e, &m)) {
-                        NSData *d = [NSData dataWithBytes:m.data length:m.size];
-                        munmap(m.base, m.base_len);
-                        return d;
-                    }
-                }
-            }
-            return nil;
-        };
-
-        NSMutableDictionary<NSString *, NSDictionary *> *jsonCache = [NSMutableDictionary dictionary];
-        NSMutableDictionary<NSString *, id<MTLLibrary>> *libCache = [NSMutableDictionary dictionary];
-
-        NSDictionary *(^loadJson)(NSString *) = ^NSDictionary *(NSString *key) {
-            NSDictionary *cached = jsonCache[key];
-            if (cached) return cached;
-            NSData *d = readMslData([NSString stringWithFormat:@"%@_b.json", key]);
-            if (!d) return nil;
-            id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-            if (![obj isKindOfClass:[NSDictionary class]]) return nil;
-            if (jsonCache.count >= 64) [jsonCache removeAllObjects];
-            jsonCache[key] = obj;
-            return obj;
-        };
-
-        id<MTLLibrary> (^loadLib)(NSString *) = ^id<MTLLibrary> (NSString *fname) {
-            id<MTLLibrary> cached = libCache[fname];
-            if (cached) return cached;
-            NSData *d = readMslData(fname);
-            if (!d.length) return nil;
-            NSError *le = nil;
-            dispatch_data_t dd = dispatch_data_create(d.bytes, d.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-            id<MTLLibrary> lib = [dev newLibraryWithData:dd error:&le];
-            if (!lib) return nil;
-            lib_tag_bytes(lib, d.bytes, d.length);
-            if (libCache.count >= 48) [libCache removeAllObjects];
-            libCache[fname] = lib;
-            return lib;
-        };
-
-        __block id<MTL4PipelineDataSetSerializer> ser = nil;
-        __block id<MTL4Compiler> comp = nil;
-        __block NSMutableData *batchKeys = [NSMutableData data];
-        __block int batchCount = 0;
-
-        BOOL (^openEpoch)(void) = ^BOOL(void) {
-            MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new];
-            sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
-            ser = [dev newPipelineDataSetSerializerWithDescriptor:sd];
-            if (!ser) return NO;
-            MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
-            cd.pipelineDataSetSerializer = ser;
-            NSError *ce = nil;
-            comp = [dev newCompilerWithDescriptor:cd error:&ce];
-            if (!comp) { ser = nil; return NO; }
-            batchKeys = [NSMutableData data];
-            batchCount = 0;
-            return YES;
-        };
-
+        // Shared state protected by stateLock (strictly local to this call; never mutates process globals)
+        NSLock *stateLock = [NSLock new];
+        __block long nextIdx = 0;
+        __block long doneCount = 0;
+        __block long compiledCount = 0;
         __block int seqCounter = nextSeq;
-        BOOL (^flushBatch)(NSString **) = ^BOOL(NSString **outErr) {
-            if (batchCount <= 0 || !ser) return YES;
-            NSString *finalPath = [archDir stringByAppendingPathComponent:[NSString stringWithFormat:@"p%05d.mtl4a", seqCounter++]];
-            NSString *tmpPath = [finalPath stringByAppendingString:@".tmp"];
-            NSError *we = nil;
-            ser_begin();
-            BOOL ok = [ser serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:tmpPath] error:&we];
-            ser_end();
-            ser = nil;
-            comp = nil;
-            if (ok) {
-                NSString *kp = arch_keys_path(finalPath);
-                int keyed = arch_keys_write(kp, batchKeys, 1);
-                if (!keyed || rename(tmpPath.fileSystemRepresentation, finalPath.fileSystemRepresentation) != 0) {
-                    unlink(tmpPath.fileSystemRepresentation);
-                    if (keyed) unlink(kp.fileSystemRepresentation);
-                    ok = NO;
-                    if (outErr) *outErr = @"Failed to save compiled shader archive to storage (check free space or drive connection).";
-                }
-            } else {
-                unlink(tmpPath.fileSystemRepresentation);
-                if (outErr) *outErr = [NSString stringWithFormat:@"Failed to serialize shader archive: %@", we.localizedDescription ?: @"write error"];
-            }
-            batchKeys = [NSMutableData data];
-            batchCount = 0;
-            return ok;
-        };
+        __block NSString *missingLib = nil;
+        __block NSString *ioErr = nil;
+        __block int result = 0;
+        __block int savingWorkers = 0;
 
-        if (!openEpoch()) {
-            if (img) romfs_image_close(img);
-            setErr(@"Could not create Metal 4 shader compiler.");
-            return -1;
-        }
+        const int nWorkers = 4;
+        dispatch_group_t grp = dispatch_group_create();
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
 
-        NSString *missingLib = nil;
-        NSString *ioErr = nil;
-        int result = 0;
+        for (int wid = 0; wid < nWorkers; wid++) {
+            dispatch_group_async(grp, q, ^{
+                @autoreleasepool {
+                    NSMutableDictionary<NSString *, NSDictionary *> *jsonCache = [NSMutableDictionary dictionary];
+                    NSMutableDictionary<NSString *, id<MTLLibrary>> *libCache = [NSMutableDictionary dictionary];
+                    __block id<MTL4PipelineDataSetSerializer> ser = nil;
+                    __block id<MTL4Compiler> comp = nil;
+                    __block NSMutableData *batchKeys = [NSMutableData data];
+                    __block int batchCount = 0;
 
-        for (long i = 0; i < total; i++) {
-            if (cancel_flag && atomic_load(cancel_flag)) {
-                (void)flushBatch(nil);
-                result = 1;
-                break;
-            }
-            if (should_pause && should_pause()) {
-                (void)flushBatch(nil);
-                [libCache removeAllObjects];
-                [jsonCache removeAllObjects];
-                while (should_pause()) {
-                    if (on_progress) on_progress(i, total, 2);
-                    if (cancel_flag && atomic_load(cancel_flag)) { result = 1; break; }
-                    usleep(500000);
-                }
-                if (result == 1) break;
-                if (!comp && !openEpoch()) {
-                    ioErr = @"Could not re-open Metal 4 compiler after memory pause.";
-                    result = -1;
-                    break;
-                }
-            }
-
-            @autoreleasepool {
-                NSArray<NSString *> *pair = pairs[(NSUInteger)i];
-                NSString *vk = pair[0], *fk = pair[1];
-                NSDictionary *vj = loadJson(vk);
-                NSDictionary *fj = loadJson(fk);
-                if (!vj) { if (!missingLib) missingLib = [NSString stringWithFormat:@"%@_b.json", vk]; }
-                else if (!fj) { if (!missingLib) missingLib = [NSString stringWithFormat:@"%@_b.json", fk]; }
-                else if ([vj[@"chain"] isEqual:@DMSH_CHAIN] && [fj[@"chain"] isEqual:@DMSH_CHAIN] && !vj[@"mesh_stage"]) {
-                    int pull = [vj[@"pull"] isKindOfClass:[NSDictionary class]];
-                    NSArray *vi = vj[@"vertex_inputs"]; BOOL skip = (!pull && [vi isKindOfClass:[NSArray class]] && vi.count > 0) || [vj[@"layer_out"] boolValue];
-                    NSDictionary *fr = fj[@"raster"];
-                    if (!skip && [fr isKindOfClass:[NSDictionary class]] && [fr[@"primitive_id"] intValue]) skip = YES;
-                    if (!skip) {
-                        NSString *ventry = zero && vj[@"entry_z"] ? vj[@"entry_z"] : vj[@"entry"];
-                        NSString *fentry = fj[@"entry"] ?: @"main0";
-                        if (pull) ventry = side_entry(vj[@"pull"], zero && vj[@"entry_z"] ? @"entry_z" : @"entry", ventry);
-                        NSString *vfname = [NSString stringWithFormat:@"%@%@.metallib", vk, pull ? @"_bp" : @"_b"];
-                        NSString *ffname = [NSString stringWithFormat:@"%@_b.metallib", fk];
-                        id<MTLLibrary> vl = loadLib(vfname);
-                        id<MTLLibrary> fl = vl ? loadLib(ffname) : nil;
-                        if (!vl) { if (!missingLib) missingLib = vfname; }
-                        else if (!fl) { if (!missingLib) missingLib = ffname; }
-                        else {
-                            MTL4FunctionDescriptor *vf = pre_fn(vl, ventry);
-                            MTL4FunctionDescriptor *ff = pre_fn(fl, fentry);
-                            if (vf && ff) {
-                                MTL4RenderPipelineDescriptor *m = [MTL4RenderPipelineDescriptor new];
-                                m.vertexFunctionDescriptor = vf;
-                                m.fragmentFunctionDescriptor = ff;
-                                m.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
-                                m.rasterSampleCount = 1;
-                                for (int c = 0; c < 8; c++) {
-                                    MTL4RenderPipelineColorAttachmentDescriptor *a = m.colorAttachments[c];
-                                    a.pixelFormat = MTLPixelFormatUnspecialized;
-                                    a.writeMask = MTLColorWriteMaskUnspecialized;
-                                    a.blendingState = MTL4BlendStateUnspecialized;
-                                    a.sourceRGBBlendFactor = a.destinationRGBBlendFactor = a.sourceAlphaBlendFactor = a.destinationAlphaBlendFactor = MTLBlendFactorUnspecialized;
-                                    a.rgbBlendOperation = a.alphaBlendOperation = MTLBlendOperationUnspecialized;
+                    NSData *(^readMslData)(NSString *) = ^NSData *(NSString *name) {
+                        if (hasFolder) {
+                            NSString *fp = [chainFolder stringByAppendingPathComponent:name];
+                            NSData *d = [NSData dataWithContentsOfFile:fp];
+                            if (d) return d;
+                        }
+                        if (img) {
+                            const img_ent *e = msl_image_find(img, name.UTF8String);
+                            if (e) {
+                                msl_map m;
+                                if (msl_image_map(img, e, &m)) {
+                                    NSData *d = [NSData dataWithBytes:m.data length:m.size];
+                                    munmap(m.base, m.base_len);
+                                    return d;
                                 }
-                                uint64_t k = arch_key(m);
-                                if (k && ![existingKeys containsObject:@(k)]) {
-                                    if (!comp && !openEpoch()) {
-                                        ioErr = @"Could not create Metal 4 shader compiler.";
-                                        result = -1;
+                            }
+                        }
+                        return nil;
+                    };
+
+                    NSDictionary *(^loadJson)(NSString *) = ^NSDictionary *(NSString *key) {
+                        NSDictionary *cached = jsonCache[key];
+                        if (cached) return cached;
+                        NSData *d = readMslData([NSString stringWithFormat:@"%@_b.json", key]);
+                        if (!d) return nil;
+                        id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+                        if (![obj isKindOfClass:[NSDictionary class]]) return nil;
+                        if (jsonCache.count >= 48) [jsonCache removeAllObjects];
+                        jsonCache[key] = obj;
+                        return obj;
+                    };
+
+                    id<MTLLibrary> (^loadLib)(NSString *) = ^id<MTLLibrary> (NSString *fname) {
+                        id<MTLLibrary> cached = libCache[fname];
+                        if (cached) return cached;
+                        NSData *d = readMslData(fname);
+                        if (!d.length) return nil;
+                        NSError *le = nil;
+                        dispatch_data_t dd = dispatch_data_create(d.bytes, d.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+                        id<MTLLibrary> lib = [dev newLibraryWithData:dd error:&le];
+                        if (!lib) return nil;
+                        lib_tag_bytes(lib, d.bytes, d.length);
+                        if (libCache.count >= 24) [libCache removeAllObjects];
+                        libCache[fname] = lib;
+                        return lib;
+                    };
+
+                    BOOL (^openEpoch)(void) = ^BOOL(void) {
+                        MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new];
+                        sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+                        ser = [dev newPipelineDataSetSerializerWithDescriptor:sd];
+                        if (!ser) return NO;
+                        MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
+                        cd.pipelineDataSetSerializer = ser;
+                        NSError *ce = nil;
+                        comp = [dev newCompilerWithDescriptor:cd error:&ce];
+                        if (!comp) { ser = nil; return NO; }
+                        batchKeys = [NSMutableData data];
+                        batchCount = 0;
+                        return YES;
+                    };
+
+                    BOOL (^flushBatch)(NSString **) = ^BOOL(NSString **outErr) {
+                        if (batchCount <= 0 || !ser) return YES;
+                        [stateLock lock];
+                        int seq = seqCounter++;
+                        savingWorkers++;
+                        long curDone = doneCount, curComp = compiledCount;
+                        [stateLock unlock];
+                        if (on_progress) on_progress(curDone, total, curComp, 6);
+
+                        NSString *finalPath = [archDir stringByAppendingPathComponent:[NSString stringWithFormat:@"p%05d.mtl4a", seq]];
+                        NSString *tmpPath = [finalPath stringByAppendingString:@".tmp"];
+                        NSError *we = nil;
+                        ser_begin();
+                        BOOL ok = [ser serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:tmpPath] error:&we];
+                        ser_end();
+                        ser = nil;
+                        comp = nil;
+                        if (ok) {
+                            NSString *kp = arch_keys_path(finalPath);
+                            int keyed = arch_keys_write(kp, batchKeys, 1);
+                            if (!keyed || rename(tmpPath.fileSystemRepresentation, finalPath.fileSystemRepresentation) != 0) {
+                                unlink(tmpPath.fileSystemRepresentation);
+                                if (keyed) unlink(kp.fileSystemRepresentation);
+                                ok = NO;
+                                if (outErr) *outErr = @"Failed to save compiled shader archive to storage (check free space or drive connection).";
+                            }
+                        } else {
+                            unlink(tmpPath.fileSystemRepresentation);
+                            if (outErr) *outErr = [NSString stringWithFormat:@"Failed to serialize shader archive: %@", we.localizedDescription ?: @"write error"];
+                        }
+                        batchKeys = [NSMutableData data];
+                        batchCount = 0;
+
+                        [stateLock lock];
+                        savingWorkers--;
+                        int stillSaving = savingWorkers > 0;
+                        curDone = doneCount; curComp = compiledCount;
+                        int curRes = result;
+                        [stateLock unlock];
+                        if (curRes == 0 && on_progress) on_progress(curDone, total, curComp, stillSaving ? 6 : 1);
+                        return ok;
+                    };
+
+                    int lastActive = -1;
+                    for (;;) {
+                        if (cancel_flag && atomic_load(cancel_flag)) {
+                            (void)flushBatch(nil);
+                            [stateLock lock];
+                            if (result == 0) result = 1;
+                            [stateLock unlock];
+                            break;
+                        }
+
+                        int gameActive = (is_game_active && is_game_active()) ? 1 : 0;
+                        if (gameActive != lastActive) {
+                            pthread_set_qos_class_self_np(gameActive ? QOS_CLASS_BACKGROUND : QOS_CLASS_UTILITY, 0);
+                            lastActive = gameActive;
+                        }
+                        if (gameActive && wid > 0) {
+                            // Yield extra workers while a game is actively playing so gameplay has zero stutter.
+                            if (batchCount > 0) (void)flushBatch(nil);
+                            ser = nil; comp = nil;
+                            [libCache removeAllObjects];
+                            [jsonCache removeAllObjects];
+                            [stateLock lock];
+                            BOOL doneAll = (result != 0 || nextIdx >= total);
+                            [stateLock unlock];
+                            if (doneAll) break;
+                            usleep(200000);
+                            continue;
+                        }
+
+                        if (should_pause && should_pause()) {
+                            (void)flushBatch(nil);
+                            ser = nil; comp = nil;
+                            [libCache removeAllObjects];
+                            [jsonCache removeAllObjects];
+                            while (should_pause()) {
+                                [stateLock lock];
+                                long curDone = doneCount, curComp = compiledCount;
+                                int curRes = result;
+                                [stateLock unlock];
+                                if (curRes != 0) break;
+                                if (on_progress) on_progress(curDone, total, curComp, 2);
+                                if (cancel_flag && atomic_load(cancel_flag)) {
+                                    [stateLock lock];
+                                    if (result == 0) result = 1;
+                                    [stateLock unlock];
+                                    break;
+                                }
+                                usleep(500000);
+                            }
+                            [stateLock lock];
+                            int curRes = result;
+                            [stateLock unlock];
+                            if (curRes != 0) break;
+                            continue;
+                        }
+
+                        [stateLock lock];
+                        if (result != 0 || nextIdx >= total) {
+                            [stateLock unlock];
+                            break;
+                        }
+                        long i = nextIdx++;
+                        [stateLock unlock];
+
+                        NSString *localErr = nil;
+                        @autoreleasepool {
+                            NSArray<NSString *> *pair = pairs[(NSUInteger)i];
+                            NSString *vk = pair[0], *fk = pair[1];
+                            NSDictionary *vj = loadJson(vk);
+                            NSDictionary *fj = loadJson(fk);
+                            if (!vj) {
+                                [stateLock lock];
+                                if (!missingLib) missingLib = [NSString stringWithFormat:@"%@_b.json", vk];
+                                [stateLock unlock];
+                            } else if (!fj) {
+                                [stateLock lock];
+                                if (!missingLib) missingLib = [NSString stringWithFormat:@"%@_b.json", fk];
+                                [stateLock unlock];
+                            } else if ([vj[@"chain"] isEqual:@DMSH_CHAIN] && [fj[@"chain"] isEqual:@DMSH_CHAIN] && !vj[@"mesh_stage"]) {
+                                int pull = [vj[@"pull"] isKindOfClass:[NSDictionary class]];
+                                NSArray *vi = vj[@"vertex_inputs"];
+                                BOOL skip = (!pull && [vi isKindOfClass:[NSArray class]] && vi.count > 0) || [vj[@"layer_out"] boolValue];
+                                NSDictionary *fr = fj[@"raster"];
+                                if (!skip && [fr isKindOfClass:[NSDictionary class]] && [fr[@"primitive_id"] intValue]) skip = YES;
+                                if (!skip) {
+                                    NSString *ventry = zero && vj[@"entry_z"] ? vj[@"entry_z"] : vj[@"entry"];
+                                    NSString *fentry = fj[@"entry"] ?: @"main0";
+                                    if (pull) ventry = side_entry(vj[@"pull"], zero && vj[@"entry_z"] ? @"entry_z" : @"entry", ventry);
+                                    NSString *vfname = [NSString stringWithFormat:@"%@%@.metallib", vk, pull ? @"_bp" : @"_b"];
+                                    NSString *ffname = [NSString stringWithFormat:@"%@_b.metallib", fk];
+                                    id<MTLLibrary> vl = loadLib(vfname);
+                                    id<MTLLibrary> fl = vl ? loadLib(ffname) : nil;
+                                    if (!vl) {
+                                        [stateLock lock];
+                                        if (!missingLib) missingLib = vfname;
+                                        [stateLock unlock];
+                                    } else if (!fl) {
+                                        [stateLock lock];
+                                        if (!missingLib) missingLib = ffname;
+                                        [stateLock unlock];
                                     } else {
-                                        NSError *ce = nil;
-                                        ser_compile_begin();
-                                        id<MTLRenderPipelineState> ps = [comp newRenderPipelineStateWithDescriptor:m compilerTaskOptions:nil error:&ce];
-                                        if (!ps) {
-                                            MTL4RenderPipelineDescriptor *fb = (MTL4RenderPipelineDescriptor *)mtl4_desc_sparse_off_false(m);
-                                            if (fb) {
-                                                uint64_t fk2 = arch_key(fb);
-                                                if (fk2 && ![existingKeys containsObject:@(fk2)]) {
-                                                    ps = [comp newRenderPipelineStateWithDescriptor:fb compilerTaskOptions:nil error:&ce];
-                                                    if (ps) k = fk2;
-                                                }
+                                        MTL4FunctionDescriptor *vf = pre_fn(vl, ventry);
+                                        MTL4FunctionDescriptor *ff = pre_fn(fl, fentry);
+                                        if (vf && ff) {
+                                            MTL4RenderPipelineDescriptor *m = [MTL4RenderPipelineDescriptor new];
+                                            m.vertexFunctionDescriptor = vf;
+                                            m.fragmentFunctionDescriptor = ff;
+                                            m.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
+                                            m.rasterSampleCount = 1;
+                                            for (int c = 0; c < 8; c++) {
+                                                MTL4RenderPipelineColorAttachmentDescriptor *a = m.colorAttachments[c];
+                                                a.pixelFormat = MTLPixelFormatUnspecialized;
+                                                a.writeMask = MTLColorWriteMaskUnspecialized;
+                                                a.blendingState = MTL4BlendStateUnspecialized;
+                                                a.sourceRGBBlendFactor = a.destinationRGBBlendFactor = a.sourceAlphaBlendFactor = a.destinationAlphaBlendFactor = MTLBlendFactorUnspecialized;
+                                                a.rgbBlendOperation = a.alphaBlendOperation = MTLBlendOperationUnspecialized;
                                             }
-                                        }
-                                        ser_compile_end();
-                                        if (ps) {
-                                            [batchKeys appendBytes:&k length:sizeof(k)];
-                                            [existingKeys addObject:@(k)];
-                                            batchCount++;
-                                            if (batchCount >= 96) {
-                                                if (!flushBatch(&ioErr)) {
-                                                    result = -1;
-                                                } else if (!openEpoch()) {
-                                                    ioErr = @"Could not reopen Metal 4 compiler for next batch.";
-                                                    result = -1;
+                                            uint64_t k = arch_key(m);
+                                            BOOL needCompile = NO;
+                                            if (k) {
+                                                [stateLock lock];
+                                                if (![existingKeys containsObject:@(k)]) {
+                                                    [existingKeys addObject:@(k)];
+                                                    needCompile = YES;
+                                                }
+                                                [stateLock unlock];
+                                            }
+                                            if (needCompile) {
+                                                if (!comp && !openEpoch()) {
+                                                    localErr = @"Could not create Metal 4 shader compiler.";
+                                                } else {
+                                                    NSError *ce = nil;
+                                                    ser_compile_begin();
+                                                    id<MTLRenderPipelineState> ps = [comp newRenderPipelineStateWithDescriptor:m compilerTaskOptions:nil error:&ce];
+                                                    if (!ps) {
+                                                        MTL4RenderPipelineDescriptor *fb = (MTL4RenderPipelineDescriptor *)mtl4_desc_sparse_off_false(m);
+                                                        if (fb) {
+                                                            uint64_t fk2 = arch_key(fb);
+                                                            BOOL needFb = NO;
+                                                            if (fk2) {
+                                                                [stateLock lock];
+                                                                if (![existingKeys containsObject:@(fk2)]) {
+                                                                    [existingKeys addObject:@(fk2)];
+                                                                    needFb = YES;
+                                                                }
+                                                                [stateLock unlock];
+                                                            }
+                                                            if (needFb) {
+                                                                ps = [comp newRenderPipelineStateWithDescriptor:fb compilerTaskOptions:nil error:&ce];
+                                                                if (ps) k = fk2;
+                                                            }
+                                                        }
+                                                    }
+                                                    ser_compile_end();
+                                                    if (ps) {
+                                                        [batchKeys appendBytes:&k length:sizeof(k)];
+                                                        batchCount++;
+                                                        [stateLock lock];
+                                                        compiledCount++;
+                                                        [stateLock unlock];
+                                                        if (batchCount >= 96) {
+                                                            if (!flushBatch(&localErr)) {
+                                                                // localErr set
+                                                            } else if (!openEpoch()) {
+                                                                localErr = @"Could not reopen Metal 4 compiler for next batch.";
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -43956,29 +44062,51 @@ int dm_bg_prepare_game_pso(const char *dm_dir,
                                 }
                             }
                         }
+
+                        if (localErr) {
+                            [stateLock lock];
+                            if (result == 0) { ioErr = localErr; result = -1; }
+                            [stateLock unlock];
+                            break;
+                        }
+
+                        [stateLock lock];
+                        doneCount++;
+                        long curDone = doneCount, curComp = compiledCount;
+                        int stillSaving = savingWorkers > 0;
+                        int curRes = result;
+                        [stateLock unlock];
+                        if (curRes == 0 && on_progress) on_progress(curDone, total, curComp, stillSaving ? 6 : 1);
+                        if (gameActive) usleep(12000);
+                    }
+
+                    // Flush any remaining compiled pipelines for this worker
+                    NSString *finalErr = nil;
+                    [stateLock lock];
+                    int curRes = result;
+                    [stateLock unlock];
+                    if (curRes == 0 && batchCount > 0) {
+                        if (!flushBatch(&finalErr)) {
+                            [stateLock lock];
+                            if (result == 0) { ioErr = finalErr; result = -1; }
+                            [stateLock unlock];
+                        }
+                    } else {
+                        ser = nil;
+                        comp = nil;
                     }
                 }
-            }
-
-            if (result != 0) break;
-            if (on_progress) on_progress(i + 1, total, 1);
-            if (is_game_active && is_game_active()) usleep(12000);
-            else usleep(500);
+            });
         }
 
+        dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+
         if (result == 0) {
-            if (!flushBatch(&ioErr)) {
-                result = -1;
-            } else {
-                NSString *finalStamp = missingLib
-                    ? [wantStamp stringByAppendingFormat:@"libs\tmissing\t%@\n", missingLib]
-                    : [wantStamp stringByAppendingString:@"libs\tall\n"];
-                [finalStamp writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-                if (on_progress) on_progress(total, total, 3);
-            }
-        } else {
-            ser = nil;
-            comp = nil;
+            NSString *finalStamp = missingLib
+                ? [wantStamp stringByAppendingFormat:@"libs\tmissing\t%@\n", missingLib]
+                : [wantStamp stringByAppendingString:@"libs\tall\n"];
+            [finalStamp writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            if (on_progress) on_progress(total, total, compiledCount, 3);
         }
 
         if (img) romfs_image_close(img);

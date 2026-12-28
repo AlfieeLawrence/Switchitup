@@ -129,7 +129,7 @@ struct SwitchitupRootView: View {
                         }
                         shaderQueue.refresh()
                     }
-                    .padding(.bottom, screen == .home ? 128 : 48)
+                    .padding(.bottom, screen == .home ? 182 : 56)
                 }
                 .allowsHitTesting(true)
                 .transition(.opacity)
@@ -671,8 +671,8 @@ struct SwitchitupRootView: View {
     private func closeSuspendedGame(_ pkg: SwitchGamePackage) {
         guard activeSuspendedTitleID == pkg.titleID else { return }
         confirmTitle = "Close \(pkg.name)?"
-        confirmMessage = "Closes the suspended game and keeps its saves. Switchitup then closes, because a game cannot be unloaded while the app stays open. Open Switchitup again to return to the Home Menu."
-        confirmActionLabel = "Close Game"
+        confirmMessage = "Your saves and shader cache will be saved first. Because iPadOS cannot unload a running game's engine in-place, Switchitup will close cleanly — reopen it to start this or another game fresh."
+        confirmActionLabel = "Save & Close Switchitup"
         confirmDestructive = true
         confirmOnAccept = { sw_shutdown_app() }
         showConfirmDialog = true
