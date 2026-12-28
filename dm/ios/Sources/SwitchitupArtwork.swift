@@ -3,6 +3,96 @@
 import SwiftUI
 import UIKit
 
+struct SwitchColorPreset: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let r: CGFloat, g: CGFloat, b: CGFloat
+    let deepL: (CGFloat, CGFloat, CGFloat)
+    let deepD: (CGFloat, CGFloat, CGFloat)
+
+    var color: Color { Color(red: r, green: g, blue: b) }
+    var deepColor: Color {
+        Color(UIColor { t in
+            let c = t.userInterfaceStyle == .dark ? deepD : deepL
+            return UIColor(red: c.0, green: c.1, blue: c.2, alpha: 1)
+        })
+    }
+
+    static func == (lhs: SwitchColorPreset, rhs: SwitchColorPreset) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+
+    static let all: [SwitchColorPreset] = [
+        SwitchColorPreset(id: "cyan",     name: "Sky Cyan",      r: 0.055, g: 0.647, b: 0.914, deepL: (0.008, 0.518, 0.780), deepD: (0.220, 0.765, 0.980)),
+        SwitchColorPreset(id: "coral",    name: "Coral Red",     r: 0.937, g: 0.267, b: 0.267, deepL: (0.760, 0.160, 0.180), deepD: (0.985, 0.440, 0.440)),
+        SwitchColorPreset(id: "mint",     name: "Emerald Mint",  r: 0.063, g: 0.725, b: 0.506, deepL: (0.020, 0.520, 0.360), deepD: (0.240, 0.860, 0.640)),
+        SwitchColorPreset(id: "purple",   name: "Violet Purple", r: 0.545, g: 0.361, b: 0.965, deepL: (0.410, 0.220, 0.820), deepD: (0.710, 0.560, 1.000)),
+        SwitchColorPreset(id: "amber",    name: "Sunset Amber",  r: 0.961, g: 0.620, b: 0.043, deepL: (0.740, 0.430, 0.000), deepD: (0.990, 0.740, 0.240)),
+        SwitchColorPreset(id: "blue",     name: "Royal Blue",    r: 0.231, g: 0.510, b: 0.965, deepL: (0.140, 0.360, 0.820), deepD: (0.420, 0.660, 1.000)),
+        SwitchColorPreset(id: "pink",     name: "Berry Pink",    r: 0.925, g: 0.282, b: 0.600, deepL: (0.740, 0.160, 0.460), deepD: (0.980, 0.480, 0.740)),
+        SwitchColorPreset(id: "teal",     name: "Ocean Teal",    r: 0.082, g: 0.722, b: 0.651, deepL: (0.030, 0.520, 0.470), deepD: (0.260, 0.850, 0.780)),
+        SwitchColorPreset(id: "lime",     name: "Neon Lime",     r: 0.400, g: 0.760, b: 0.180, deepL: (0.270, 0.560, 0.090), deepD: (0.580, 0.900, 0.340)),
+        SwitchColorPreset(id: "graphite", name: "Graphite",      r: 0.390, g: 0.455, b: 0.545, deepL: (0.240, 0.290, 0.370), deepD: (0.680, 0.740, 0.820)),
+    ]
+
+    static func byID(_ id: String?) -> SwitchColorPreset {
+        all.first(where: { $0.id == id }) ?? all[0]
+    }
+}
+
+final class SwitchUserProfileStore: ObservableObject {
+    static let shared = SwitchUserProfileStore()
+    @Published var revision: Int = 0
+
+    private static let activeSlotKey = "sw.user.activeSlot"
+    private static func userColorKey(_ slot: Int) -> String { "sw.user.(slot).avatarColor" }
+    private static func menuColorKey(_ slot: Int) -> String { "sw.user.(slot).menuColor" }
+
+    var activeUserSlot: Int {
+        get {
+            let saved = UserDefaults.standard.object(forKey: Self.activeSlotKey) as? Int ?? 0
+            return (saved >= 0 && saved < 8) ? saved : 0
+        }
+        set {
+            let clamped = max(0, min(7, newValue))
+            UserDefaults.standard.set(clamped, forKey: Self.activeSlotKey)
+            AccountUsers.select(clamped)
+            revision &+= 1
+        }
+    }
+
+    func userColorPreset(for slot: Int) -> SwitchColorPreset {
+        if let id = UserDefaults.standard.string(forKey: Self.userColorKey(slot)) {
+            return SwitchColorPreset.byID(id)
+        }
+        let presets = SwitchColorPreset.all
+        return presets[abs(slot) % presets.count]
+    }
+
+    func setUserColor(_ id: String, for slot: Int) {
+        UserDefaults.standard.set(id, forKey: Self.userColorKey(slot))
+        revision &+= 1
+    }
+
+    func menuColorID(for slot: Int) -> String {
+        UserDefaults.standard.string(forKey: Self.menuColorKey(slot)) ?? "cyan"
+    }
+
+    func menuColorPreset(for slot: Int) -> SwitchColorPreset {
+        let id = menuColorID(for: slot)
+        if id == "follow" { return userColorPreset(for: slot) }
+        return SwitchColorPreset.byID(id)
+    }
+
+    func setMenuColor(_ id: String, for slot: Int) {
+        UserDefaults.standard.set(id, forKey: Self.menuColorKey(slot))
+        revision &+= 1
+    }
+
+    var activeMenuPreset: SwitchColorPreset {
+        menuColorPreset(for: activeUserSlot)
+    }
+}
+
 enum SwitchTheme {
     private static func dyn(_ l: (CGFloat, CGFloat, CGFloat), _ d: (CGFloat, CGFloat, CGFloat)) -> Color {
         Color(UIColor { t in
@@ -17,8 +107,9 @@ enum SwitchTheme {
     static let border     = dyn((0.839, 0.863, 0.902), (0.275, 0.294, 0.333))
     static let ink        = dyn((0.094, 0.110, 0.141), (0.953, 0.961, 0.976))
     static let muted      = dyn((0.424, 0.455, 0.510), (0.620, 0.655, 0.718))
-    static let cyan       = Color(red: 0.055, green: 0.647, blue: 0.914)
-    static let cyanDeep   = dyn((0.008, 0.518, 0.780), (0.220, 0.765, 0.980))
+    static let baseCyan   = Color(red: 0.055, green: 0.647, blue: 0.914)
+    static var cyan: Color { SwitchUserProfileStore.shared.activeMenuPreset.color }
+    static var cyanDeep: Color { SwitchUserProfileStore.shared.activeMenuPreset.deepColor }
     static let coral      = Color(red: 0.937, green: 0.267, blue: 0.267)
     static let mint       = Color(red: 0.063, green: 0.725, blue: 0.506)
     static let amber      = Color(red: 0.961, green: 0.620, blue: 0.043)

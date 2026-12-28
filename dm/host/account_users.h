@@ -27,6 +27,8 @@ int dm_account_create_user(int user);
 int dm_account_add_user(const char *nick);
 // Set or clear (NULL or "") the custom nickname for a registered slot (0..DM_USERS-1). 0 on success, -1 on failure.
 int dm_account_set_nickname(int user, const char *nick);
+// Remove a registered secondary user (1..DM_USERS-1) from the registry (keeps save files on disk). 0 on success, -1 on failure.
+int dm_account_delete_user(int user);
 // 1 if nick is 1..DM_NICK_MAX valid UTF-8 bytes without ASCII control characters or leading/trailing space.
 int dm_account_nick_valid(const char *nick);
 // Effective nickname for slot (0..DM_USERS-1): slot 0 uses DM_NICK if non-empty, else custom nick, else "Player";

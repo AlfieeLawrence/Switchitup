@@ -37,6 +37,12 @@ final class SwitchIconCache {
         return img
     }
 
+    func invalidate(url: URL?) {
+        guard let url else { return }
+        for sz in [128, 256, 384, 512] {
+            cache.removeObject(forKey: "\(url.path)#\(sz)" as NSString)
+        }
+    }
     func clearAll() { cache.removeAllObjects() }
 }
 
@@ -136,6 +142,18 @@ struct SwitchGameMoveProgress: Equatable {
         guard totalBytes > 0 else { return 0 }
         return min(1.0, max(0.0, Double(bytesCopied) / Double(totalBytes)))
     }
+}
+
+struct SwitchUserSaveEntry: Identifiable, Hashable {
+    var id: String { "\(titleID)_\(folderName)" }
+    let titleID: String
+    let folderName: String
+    let gameName: String
+    let iconURL: URL?
+    let directoryURL: URL
+    let sizeBytes: Int64
+    let fileCount: Int
+    let modifiedDate: Date?
 }
 
 final class SwitchLibraryStore: ObservableObject {
@@ -358,7 +376,8 @@ final class SwitchLibraryStore: ObservableObject {
             let iconName = records[i].iconFileName ?? "icon.png"
             let localIcon = localDir.appendingPathComponent(iconName)
             let extIcon = extURL?.appendingPathComponent(iconName)
-            let iconURL: URL? = fm.fileExists(atPath: localIcon.path) ? localIcon : ((extIcon != nil && fm.fileExists(atPath: extIcon!.path)) ? extIcon : nil)
+            let customIcon = Self.customIconURL(for: records[i].titleID)
+            let iconURL: URL? = fm.fileExists(atPath: customIcon.path) ? customIcon : (fm.fileExists(atPath: localIcon.path) ? localIcon : ((extIcon != nil && fm.fileExists(atPath: extIcon!.path)) ? extIcon : nil))
             let dylibLocal = localDir.appendingPathComponent("code/game.dylib")
             let fwDylib = Bundle.main.privateFrameworksURL?.appendingPathComponent("swgame_\(records[i].titleID).dylib")
             let hasDylib = fm.fileExists(atPath: dylibLocal.path)
@@ -423,8 +442,9 @@ final class SwitchLibraryStore: ObservableObject {
             return nil
         }
         let iconName = m.icon ?? "icon.png"
+        let customIcon = Self.customIconURL(for: m.title_id)
         let iconCandidate = dir.appendingPathComponent(iconName)
-        let iconURL = fm.fileExists(atPath: iconCandidate.path) ? iconCandidate : nil
+        let iconURL = fm.fileExists(atPath: customIcon.path) ? customIcon : (fm.fileExists(atPath: iconCandidate.path) ? iconCandidate : nil)
         let dylibURL = dir.appendingPathComponent("code/game.dylib")
         let fwDylib = Bundle.main.privateFrameworksURL?.appendingPathComponent("swgame_\(m.title_id).dylib")
         let hasDylib = fm.fileExists(atPath: dylibURL.path) || (fwDylib.map { fm.fileExists(atPath: $0.path) } ?? false)
@@ -451,24 +471,170 @@ final class SwitchLibraryStore: ObservableObject {
 
     // MARK: - Add External Game (In-Place) & Reconnect & Launch Prep
 
+    // MARK: - Custom Game Icons (Local iPad Storage — Works for Internal & Read-Only External Games)
+
+    static var customIconsRootURL: URL {
+        docsURL.appendingPathComponent("CustomIcons", isDirectory: true)
+    }
+
+    static func customIconURL(for titleID: String) -> URL {
+        customIconsRootURL.appendingPathComponent("\(titleID.uppercased()).png")
+    }
+
+    func hasCustomIcon(for titleID: String) -> Bool {
+        FileManager.default.fileExists(atPath: Self.customIconURL(for: titleID).path)
+    }
+
+    @discardableResult
+    func setCustomIcon(imageData: Data, for titleID: String) -> Bool {
+        guard let img = UIImage(data: imageData) else {
+            statusBanner = "Selected file is not a supported image (use PNG, JPG, or HEIC)."
+            return false
+        }
+        // Center-crop to square and downsample to 512x512 PNG to keep menu RAM low.
+        let side = min(img.size.width, img.size.height)
+        let outSide: CGFloat = min(512, max(128, side))
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1.0
+        format.opaque = false
+        let rendered = UIGraphicsImageRenderer(size: CGSize(width: outSide, height: outSide), format: format).image { _ in
+            let scale = outSide / max(1, side)
+            let drawW = img.size.width * scale
+            let drawH = img.size.height * scale
+            let originX = (outSide - drawW) / 2.0
+            let originY = (outSide - drawH) / 2.0
+            img.draw(in: CGRect(x: originX, y: originY, width: drawW, height: drawH))
+        }
+        guard let png = rendered.pngData() else { return false }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: Self.customIconsRootURL, withIntermediateDirectories: true)
+        let dst = Self.customIconURL(for: titleID)
+        do {
+            try png.write(to: dst, options: .atomic)
+            SwitchIconCache.shared.invalidate(url: dst)
+            SwitchIconCache.shared.clearAll()
+            statusBanner = "Updated custom icon for \(games.first(where: { $0.titleID.caseInsensitiveCompare(titleID) == .orderedSame })?.name ?? titleID)."
+            reload()
+            return true
+        } catch {
+            statusBanner = "Could not save custom icon: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func resetCustomIcon(for titleID: String) {
+        let dst = Self.customIconURL(for: titleID)
+        try? FileManager.default.removeItem(at: dst)
+        SwitchIconCache.shared.invalidate(url: dst)
+        SwitchIconCache.shared.clearAll()
+        statusBanner = "Restored default game icon."
+        reload()
+    }
+
+    // MARK: - Per-User Save Inspector
+
+    func savesForUser(slot: Int) -> [SwitchUserSaveEntry] {
+        let fm = FileManager.default
+        let root = Self.activeSavesRootURL
+        guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey], options: [.skipsHiddenFiles]) else {
+            return []
+        }
+        let suffix = slot > 0 ? "_user\(slot + 1)" : ""
+        var out: [SwitchUserSaveEntry] = []
+        for url in items {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let name = url.lastPathComponent
+            let titleID: String
+            if slot == 0 {
+                // Slot 0 owns base <TitleID> folders (not ending in _user2.._user8)
+                var isOtherUser = false
+                for u in 2...8 where name.hasSuffix("_user\(u)") { isOtherUser = true; break }
+                if isOtherUser { continue }
+                titleID = name
+            } else {
+                guard name.hasSuffix(suffix) else { continue }
+                titleID = String(name.dropLast(suffix.count))
+            }
+            var totalSize: Int64 = 0
+            var fileCount = 0
+            let dirKeys: Set<URLResourceKey> = [.contentModificationDateKey]
+            let fileKeys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+            var latestMod: Date? = (try? url.resourceValues(forKeys: dirKeys).contentModificationDate)
+            if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: Array(fileKeys)) {
+                for case let f as URL in enumerator {
+                    if let rv = try? f.resourceValues(forKeys: fileKeys), rv.isDirectory != true {
+                        totalSize += Int64(rv.fileSize ?? 0)
+                        fileCount += 1
+                        if let m = rv.contentModificationDate, (latestMod == nil || m > latestMod!) {
+                            latestMod = m
+                        }
+                    }
+                }
+            }
+            guard fileCount > 0 || totalSize > 0 else { continue }
+            let matched = games.first(where: { $0.titleID.caseInsensitiveCompare(titleID) == .orderedSame })
+            out.append(SwitchUserSaveEntry(
+                titleID: titleID,
+                folderName: name,
+                gameName: matched?.name ?? titleID,
+                iconURL: matched?.iconURL,
+                directoryURL: url,
+                sizeBytes: totalSize,
+                fileCount: fileCount,
+                modifiedDate: latestMod
+            ))
+        }
+        return out.sorted { ($0.modifiedDate ?? .distantPast) > ($1.modifiedDate ?? .distantPast) }
+    }
+
+    // MARK: - Package Root Resolution (handles picking either a .swpkg/.swupd folder OR a file inside it)
+
+    private static func resolvePackageRoot(from pickedURL: URL) -> (root: URL, pickedWasFile: Bool) {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        let exists = fm.fileExists(atPath: pickedURL.path, isDirectory: &isDir)
+        let startDir = (exists && isDir.boolValue) ? pickedURL : pickedURL.deletingLastPathComponent()
+        let pickedWasFile = !(exists && isDir.boolValue)
+        var candidate = startDir
+        for _ in 0..<3 {
+            if fm.fileExists(atPath: candidate.appendingPathComponent("manifest.json").path)
+                || fm.fileExists(atPath: candidate.appendingPathComponent("update_manifest.json").path) {
+                return (candidate, pickedWasFile)
+            }
+            let parent = candidate.deletingLastPathComponent()
+            if parent.path == candidate.path || parent.path.isEmpty { break }
+            candidate = parent
+        }
+        return (startDir, pickedWasFile)
+    }
+
     func linkExternalPackageFolder(from pickedURL: URL) {
         let scoped = pickedURL.startAccessingSecurityScopedResource()
         defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
+        let resolved = Self.resolvePackageRoot(from: pickedURL)
+        let pkgURL = resolved.root
+        let pkgScoped = (pkgURL != pickedURL) ? pkgURL.startAccessingSecurityScopedResource() : false
+        defer { if pkgScoped { pkgURL.stopAccessingSecurityScopedResource() } }
 
-        let manURL = pickedURL.appendingPathComponent("manifest.json")
+        let manURL = pkgURL.appendingPathComponent("manifest.json")
         guard let data = try? Data(contentsOf: manURL),
               let man = try? JSONDecoder().decode(SwitchGameManifest.self, from: data) else {
-            statusBanner = "Selected external folder is missing manifest.json. Pick a converted .swpkg folder."
+            statusBanner = "Selected item is missing manifest.json. Navigate into your .swpkg folder and tap 'Open' (top-right), or pick manifest.json."
             return
         }
-        guard Self.folderHasRomFS(pickedURL) else {
-            statusBanner = "Selected external folder is missing romfs.img or romfs/."
+        guard Self.folderHasRomFS(pkgURL) else {
+            if resolved.pickedWasFile {
+                statusBanner = "iPadOS only granted access to that single file. Navigate inside \(pkgURL.lastPathComponent) and tap 'Open' in the top-right corner to grant folder access."
+            } else {
+                statusBanner = "Selected external folder is missing romfs.img or romfs/."
+            }
             return
         }
-        let bookmarkB64 = (try? pickedURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil).base64EncodedString()) ?? ""
+        let bookmarkB64 = (try? pkgURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil).base64EncodedString()) ?? ""
         let localDir = Self.externalCacheRootURL.appendingPathComponent(man.title_id, isDirectory: true)
         do {
-            try Self.syncSmallLocalFiles(from: pickedURL, to: localDir, iconName: man.icon)
+            try Self.syncSmallLocalFiles(from: pkgURL, to: localDir, iconName: man.icon)
         } catch {
             statusBanner = "Could not cache local game code for \(man.name): \(error.localizedDescription)"
             return
@@ -477,7 +643,7 @@ final class SwitchLibraryStore: ObservableObject {
         var records = loadExternalRecords()
         let existingCachePref = records.first(where: { $0.titleID == man.title_id })?.cacheOnExternalDrive ?? false
         records.removeAll(where: { $0.titleID == man.title_id })
-        let vol = Self.volumeDisplayName(for: pickedURL)
+        let vol = Self.volumeDisplayName(for: pkgURL)
         records.append(SwitchExternalGameRecord(
             titleID: man.title_id,
             name: man.name,
@@ -485,7 +651,7 @@ final class SwitchLibraryStore: ObservableObject {
             version: man.version ?? "1.0.0",
             iconFileName: man.icon,
             bookmarkBase64: bookmarkB64,
-            lastKnownPath: pickedURL.path,
+            lastKnownPath: pkgURL.path,
             volumeName: vol,
             cacheOnExternalDrive: existingCachePref,
             addedAt: Date().timeIntervalSince1970
@@ -693,10 +859,14 @@ final class SwitchLibraryStore: ObservableObject {
     func importPackageFolder(from pickedURL: URL) {
         let scoped = pickedURL.startAccessingSecurityScopedResource()
         defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
+        let resolved = Self.resolvePackageRoot(from: pickedURL)
+        let pkgURL = resolved.root
+        let pkgScoped = (pkgURL != pickedURL) ? pkgURL.startAccessingSecurityScopedResource() : false
+        defer { if pkgScoped { pkgURL.stopAccessingSecurityScopedResource() } }
         let fm = FileManager.default
 
         // Check if this is an update/DLC package (.swupd)
-        let updURL = pickedURL.appendingPathComponent("update_manifest.json")
+        let updURL = pkgURL.appendingPathComponent("update_manifest.json")
         if let data = try? Data(contentsOf: updURL),
            let upd = try? JSONDecoder().decode(SwitchUpdateManifest.self, from: data) {
             let internalTarget = Self.gamesRootURL.appendingPathComponent(upd.title_id, isDirectory: true)
@@ -710,7 +880,7 @@ final class SwitchLibraryStore: ObservableObject {
             }
 
             if hasInternal {
-                mergeDirectory(from: pickedURL, to: internalTarget, skipNames: ["update_manifest.json"])
+                mergeDirectory(from: pkgURL, to: internalTarget, skipNames: ["update_manifest.json"])
                 Self.updateManifestVersion(in: internalTarget, upd: upd)
             }
             if let idx = extIdx {
@@ -718,7 +888,7 @@ final class SwitchLibraryStore: ObservableObject {
                 if let extURL = res.url {
                     let extScoped = extURL.startAccessingSecurityScopedResource()
                     defer { if extScoped { extURL.stopAccessingSecurityScopedResource() } }
-                    mergeDirectory(from: pickedURL, to: extURL, skipNames: ["update_manifest.json"])
+                    mergeDirectory(from: pkgURL, to: extURL, skipNames: ["update_manifest.json"])
                     Self.updateManifestVersion(in: extURL, upd: upd)
                     let localDir = Self.externalCacheRootURL.appendingPathComponent(upd.title_id, isDirectory: true)
                     try? Self.syncSmallLocalFiles(from: extURL, to: localDir, iconName: records[idx].iconFileName)
@@ -737,15 +907,19 @@ final class SwitchLibraryStore: ObservableObject {
         }
 
         // Otherwise full game package (.swpkg) copied to internal storage
-        let manURL = pickedURL.appendingPathComponent("manifest.json")
+        let manURL = pkgURL.appendingPathComponent("manifest.json")
         guard let data = try? Data(contentsOf: manURL),
               let man = try? JSONDecoder().decode(SwitchGameManifest.self, from: data) else {
-            statusBanner = "Selected folder is missing manifest.json or update_manifest.json."
+            statusBanner = "Selected item is missing manifest.json or update_manifest.json. Navigate into your .swpkg folder and tap 'Open' (top-right)."
+            return
+        }
+        if resolved.pickedWasFile && !Self.folderHasRomFS(pkgURL) {
+            statusBanner = "iPadOS only granted access to that single file. Navigate inside \(pkgURL.lastPathComponent) and tap 'Open' in the top-right corner to import the whole package."
             return
         }
         let target = Self.gamesRootURL.appendingPathComponent(man.title_id, isDirectory: true)
         try? fm.createDirectory(at: target, withIntermediateDirectories: true)
-        mergeDirectory(from: pickedURL, to: target, skipNames: [])
+        mergeDirectory(from: pkgURL, to: target, skipNames: [])
         let ver = man.version ?? "1.0.0"
         statusBanner = "Imported \(man.name) (Ver. \(ver)) to iPad storage."
         reload()
@@ -1221,6 +1395,7 @@ struct SwitchGamePrefs: Equatable {
 
     // Controls
     var touchHaptics: Bool = true          // DM_TOUCH_HAPTICS
+    var touchControlsMode: String = "auto" // DM_TOUCH_CONTROLS: auto | on | off
     var menuButton: String = "dim"         // DM_MENU_BUTTON: "dim", "fade", "off"
     var rumble: Bool = true                // DM_RUMBLE
     var rumbleGain: Double = 1.0           // DM_RUMBLE_GAIN: 0.0 .. 16.0
@@ -1271,6 +1446,7 @@ struct SwitchGamePrefs: Equatable {
         if let v = d.string(forKey: p + "rotation") { r.rotation = v }
         if d.object(forKey: p + "showFPS") != nil { r.showFPS = d.bool(forKey: p + "showFPS") }
         if d.object(forKey: p + "touchHaptics") != nil { r.touchHaptics = d.bool(forKey: p + "touchHaptics") }
+        if let v = d.string(forKey: p + "touchControlsMode") { r.touchControlsMode = v }
         if let v = d.string(forKey: p + "menuButton") { r.menuButton = v }
         if d.object(forKey: p + "rumble") != nil { r.rumble = d.bool(forKey: p + "rumble") }
         if d.object(forKey: p + "rumbleGain") != nil { r.rumbleGain = d.double(forKey: p + "rumbleGain") }
@@ -1316,6 +1492,7 @@ struct SwitchGamePrefs: Equatable {
         d.set(rotation, forKey: p + "rotation")
         d.set(showFPS, forKey: p + "showFPS")
         d.set(touchHaptics, forKey: p + "touchHaptics")
+        d.set(touchControlsMode, forKey: p + "touchControlsMode")
         d.set(menuButton, forKey: p + "menuButton")
         d.set(rumble, forKey: p + "rumble")
         d.set(rumbleGain, forKey: p + "rumbleGain")
@@ -1359,6 +1536,7 @@ struct SwitchGamePrefs: Equatable {
         setenv("DM_ROTATION", rotation, 1)
         setenv("DM_SHOW_FPS", showFPS ? "1" : "0", 1)
         setenv("DM_TOUCH_HAPTICS", touchHaptics ? "1" : "0", 1)
+        setenv("DM_TOUCH_CONTROLS", touchControlsMode, 1)
         setenv("DM_MENU_BUTTON", menuButton, 1)
         setenv("DM_RUMBLE", rumble ? "1" : "0", 1)
         setenv("DM_RUMBLE_GAIN", String(format: "%.2f", rumbleGain), 1)

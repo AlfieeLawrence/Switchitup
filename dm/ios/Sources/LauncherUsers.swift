@@ -15,6 +15,8 @@ private func dm_account_users_reload() -> UInt32
 private func dm_account_add_user(_ nick: UnsafePointer<CChar>?) -> Int32
 @_silgen_name("dm_account_set_nickname")
 private func dm_account_set_nickname(_ user: Int32, _ nick: UnsafePointer<CChar>?) -> Int32
+@_silgen_name("dm_account_delete_user")
+private func dm_account_delete_user(_ user: Int32) -> Int32
 @_silgen_name("dm_account_nick_valid")
 private func dm_account_nick_valid(_ nick: UnsafePointer<CChar>?) -> Int32
 @_silgen_name("dm_account_nickname")
@@ -126,6 +128,11 @@ enum AccountUsers {
             ? dm_account_set_nickname(Int32(slot), nil)
             : trimmed.withCString { dm_account_set_nickname(Int32(slot), $0) }
         return rc == 0
+    }
+
+    static func deleteUser(slot: Int) -> Bool {
+        guard slot >= 1 && slot < maxUsers else { return false }
+        return dm_account_delete_user(Int32(slot)) == 0
     }
 
     static func displayLabel(_ entry: Entry, among all: [Entry]) -> String {

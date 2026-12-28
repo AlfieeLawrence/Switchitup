@@ -107,6 +107,13 @@ static int users_parse_buf(const char *buf, size_t total, unsigned *mask_out, ch
 
 static int users_resolve_path(char *path, size_t cap) {
     path[0] = 0;
+    const char *ufile = getenv("DM_USERS_FILE");
+    if (ufile && *ufile) {
+        size_t un = strlen(ufile);
+        if (un + 1 > cap) return -1;
+        memcpy(path, ufile, un + 1);
+        return 0;
+    }
     const char *save = getenv("DM_SAVE");
     if (!save || !*save) return 0;
     size_t n = strlen(save); while (n > 1 && save[n - 1] == '/') n--;
@@ -264,6 +271,21 @@ int dm_account_set_nickname(int user, const char *nick) {
         result = users_persist_locked(g_users_mask, nicks);
     }
     if (result) ALOG("[RED] account: could not update nickname for user %d in %s", user + 1, g_users_path[0] ? g_users_path : "an unset DM_SAVE");
+    pthread_mutex_unlock(&g_users_lock);
+    return result;
+}
+
+int dm_account_delete_user(int user) {
+    if (user < 1 || user >= DM_USERS) return -1;
+    pthread_mutex_lock(&g_users_lock); users_load_locked(1);
+    int result = -1;
+    if (g_users_mask && g_users_path[0] && (g_users_mask & (1u << user))) {
+        char nicks[DM_USERS][DM_NICK_MAX + 1];
+        memcpy(nicks, g_users_nick, sizeof nicks);
+        nicks[user][0] = 0;
+        result = users_persist_locked(g_users_mask & ~(1u << user), nicks);
+    }
+    if (result) ALOG("[RED] account: could not delete user %d in %s", user + 1, g_users_path[0] ? g_users_path : "an unset DM_SAVE");
     pthread_mutex_unlock(&g_users_lock);
     return result;
 }

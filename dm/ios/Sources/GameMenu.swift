@@ -103,6 +103,7 @@ final class GameSidebarController: NSObject {
         guard isOpen else { return }
         isOpen = false
         if blocked { sw_overlay_input_pop(); blocked = false }
+        if !sw_game_is_suspended() { sw_gamepad_reattach_listeners() }
         let view = panel
         panel = nil
         view?.stopPolling()

@@ -783,6 +783,45 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
 }
 // A waiting heap can cover a nearby dynamic-resolution size (up to 1.5x larger). For new heaps, cap the extra space so a single large target does not keep tens of MB resident for reuse;
 // on < 6 GB working-set devices (8 GB iPads/iPhones/Macs), skip creation-time slack so hundreds of live heaps do not wire ~100+ MB of unused padding (issue #4212).
+// Switchitup RAM Limiter (DM_RAM_LIMIT_MB): caps Metal's working-set budget and drives
+// phys_footprint-aware cache/texture/heap/PSO trimming during gameplay & suspend.
+static _Atomic uint64_t g_ram_limit_bytes;
+static _Atomic int g_ram_limit_inited;
+void dm_gfx_refresh_ram_limit(void) {
+    const char *e = getenv("DM_RAM_LIMIT_MB");
+    uint64_t bytes = 0;
+    if (e && *e) {
+        uint64_t mb = (uint64_t)strtoull(e, NULL, 10);
+        if (mb >= 1024) bytes = mb << 20;
+    }
+    atomic_store_explicit(&g_ram_limit_bytes, bytes, memory_order_release);
+    atomic_store_explicit(&g_ram_limit_inited, 1, memory_order_release);
+}
+static uint64_t ram_limit_bytes(void) {
+    if (!atomic_load_explicit(&g_ram_limit_inited, memory_order_acquire)) dm_gfx_refresh_ram_limit();
+    return atomic_load_explicit(&g_ram_limit_bytes, memory_order_acquire);
+}
+static uint64_t effective_working_set(void) {
+    uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
+    uint64_t lim = ram_limit_bytes();
+    if (lim >= (1024ull << 20)) {
+        // Reserve ~30% of the user's RAM budget for guest heap, dylib code, and iOS runtime overhead.
+        uint64_t cap = (lim * 70ull) / 100ull;
+        if (!ws || cap < ws) ws = cap;
+    }
+    return ws;
+}
+static int ram_limit_pressure(void) {
+    uint64_t lim = ram_limit_bytes();
+    if (lim < (1024ull << 20)) return 0;
+    task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) != KERN_SUCCESS) return 0;
+    uint64_t fp = (uint64_t)vi.phys_footprint;
+    if (fp >= (lim * 92ull) / 100ull) return 3;
+    if (fp >= (lim * 85ull) / 100ull) return 2;
+    if (fp >= (lim * 75ull) / 100ull) return 1;
+    return 0;
+}
 enum { RH_SLACK = 4u << 20 };
 static uint64_t rh_new_heap_size(uint64_t size, int on, uint64_t working_set) {
     if (!on || small_working_set(working_set)) return size;
@@ -807,7 +846,7 @@ static id<MTLHeap> rh_heap(uint64_t size, MTLStorageMode sm, MTLCPUCacheMode cm,
         os_unfair_lock_unlock(&g_rh_lk);
     }
     if (got) { *reused = 1; atomic_fetch_add(&g_rh_reused, 1); return CFBridgingRelease(got); }
-    MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.type = MTLHeapTypePlacement; hd.size = rh_new_heap_size(size, on, g_dev ? g_dev.recommendedMaxWorkingSetSize : 0);
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.type = MTLHeapTypePlacement; hd.size = rh_new_heap_size(size, on, effective_working_set());
     hd.storageMode = sm; hd.cpuCacheMode = cm; hd.hazardTrackingMode = hm;
     id<MTLHeap> h = [g_dev newHeapWithDescriptor:hd];
     if (h && on) atomic_fetch_add(&g_rh_made, 1);
@@ -919,7 +958,7 @@ static void tu_upgrade(id old_t, id new_t) {
 static uint64_t rh_trim_n(int all, unsigned *n_out) {
     if (!g_rh_n) { if (n_out) *n_out = 0; return 0; }
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC), bytes = 0; unsigned n = 0;
-    uint64_t cap = rh_cap_bytes(g_dev ? g_dev.recommendedMaxWorkingSetSize : 0);
+    uint64_t cap = rh_cap_bytes(effective_working_set());
     for (;;) {
         void *drop[64]; unsigned nd = 0;
         os_unfair_lock_lock(&g_rh_lk);
@@ -1129,6 +1168,8 @@ static void res_top(const char *why) { @autoreleasepool {
 void mem_census(const char *why);
 void dm_gfx_restop(void) { res_top("DM_CTL restop"); mem_census("DM_CTL restop"); }
 void dm_gfx_memtrim(void) { int cur = atomic_load(&g_mp_want); while (cur < 1 && !atomic_compare_exchange_weak(&g_mp_want, &cur, 1)) {} MLOG("DM_CTL memtrim: a memory pressure trim at the next submission's start"); }
+static void mem_trim(void);
+void dm_gfx_suspend_memtrim(void) { @autoreleasepool { int cur = atomic_load(&g_mp_want); while (cur < 2 && !atomic_compare_exchange_weak(&g_mp_want, &cur, 2)) {} mem_trim(); } }
 // Going on helps nobody once command buffers keep failing: no frame reaches the window, and each attempt asks the driver to wire more. A host left running like that on a 16 GB Mac took the whole
 // system down, hung for hours and then a kernel panic in IOGPUGroupMemory at 14.7 GB wired. So 32 failures within a minute end the game
 static void res_top_once(NSError *err) {
@@ -7978,9 +8019,11 @@ static void mem_trim_reclaim(unsigned *rn_io, uint64_t *rb_io) {
 static void mem_trim(void) {
     int lv = atomic_exchange(&g_mp_want, 0);
     int from_budget = 0;
-    uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
-    if (!lv && mp_act_level()) {
+    uint64_t ws = effective_working_set();
+    if (!lv && (mp_act_level() || ram_limit_bytes() >= (1024ull << 20))) {
         int bp = res_budget_pressure(res_alloc_bytes_total(), ws);
+        int rbp = ram_limit_pressure();
+        if (rbp > bp) bp = rbp;
         // Hysteresis: reset g_budget_trim_lv only below 75% (bp == 0) so oscillating across 85% does not bypass the 10 s warn cooldown every frame;
         // escalating from warn (85%, bp==2) to critical (92%, bp==3) still bypasses the 10 s cooldown, and critical re-trims up to once per second.
         if (bp == 0) g_budget_trim_lv = 0;
@@ -25302,7 +25345,7 @@ enum { POOL_FRAME_BYTES = 32u << 20, POOL_REQ_BYTES = 128u << 20, POOL_SUB_MS = 
 static uint64_t g_walk_frame = ~0ull, g_walk_spent, g_walk_sub = ~0ull; static double g_walk_ms; static int g_walk_over;
 static uint64_t pool_tex_size(const tex_t *t) { return t->L.size ? t->L.size : 1; }
 static int pool_size_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
-static uint64_t pool_budget(void) { return g_dev.recommendedMaxWorkingSetSize / 20; }
+static uint64_t pool_budget(void) { uint64_t ws = effective_working_set(); return (ws ? ws : g_dev.recommendedMaxWorkingSetSize) / 20; }
 static uint64_t g_walk_req;
 // A render target no pass has written holds nothing to read, and a pass makes its texture when it renders. Made for a read, one that only registers next frame's target took three times the
 // textures and 17 GB allocated on Ocarina of Time: the game re-registers its IDs with transient targets, whose IDs a shader read as the previous texture
@@ -25893,7 +25936,7 @@ static int pool_single_level_eager(const treg_t *r, int dtt) {
     if (!t->L.size || t->L.size > POOL_SINGLE_LEVEL_MAX) return 0;
     if (!tex_from_storage(t)) return 0;
     if (!fmt_compressed(t->d.format) && !t->has_layout && !tex_cpu_written(t)) return 0;
-    if (res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) >= 1) return 0;
+    if (res_budget_pressure(res_alloc_bytes_total(), effective_working_set()) >= 1 || ram_limit_pressure() >= 1) return 0;
     return nvn_sparse_mapped(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size);
 }
 // Single-lock g_smu probe for pool_entry(!r->view): replaces up to 4 separate g_smu lock acquisitions + duplicate tex_alias_key computations.
@@ -26084,7 +26127,7 @@ static void pkg_sweep(void) {
     }
     int mp_lv = mp_act_level();
     int mp_cur = atomic_load_explicit(&g_mp_cur, memory_order_relaxed);
-    int bp = mp_lv ? res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) : 0;
+    int bp = (mp_lv || ram_limit_bytes() >= (1024ull << 20)) ? MAX(res_budget_pressure(res_alloc_bytes_total(), effective_working_set()), ram_limit_pressure()) : 0;
     int under_pressure = (mp_lv && mp_cur >= mp_lv) || bp >= 1;
     if ((!g_sweep_on && !under_pressure) || (g_sweep_last && g_tu_now >= g_sweep_last && g_tu_now - g_sweep_last < PKG_SWEEP_DS)) return;
     g_sweep_last = g_tu_now;
@@ -26600,7 +26643,7 @@ static int pool_mark_off(void) {
     // Keep shader pool read marks live under residency-budget (>=75%) or OS memory pressure so mem_trim's short-idle dead-target eviction has exact per-frame stamps.
     if (mp_act_level() &&
         (atomic_load_explicit(&g_mp_cur, memory_order_relaxed) >= mp_act_level() ||
-         res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) >= 1))
+         (res_budget_pressure(res_alloc_bytes_total(), effective_working_set()) >= 1 || ram_limit_pressure() >= 1)))
         mark_on = 1;
     else if (f <= atomic_load_explicit(&g_pm_on_until, memory_order_relaxed))
         mark_on = 1;
@@ -26638,7 +26681,7 @@ static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keep
             g_pm_tu_probe_frame = 0; g_pm_tu_probe_fence = 0; g_pm_skipped_since_tu = 0;
         }
         if (sw_on(tu_mode())) {
-            int bp = mp_act_level() ? res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) : 0;
+            int bp = (mp_act_level() || ram_limit_bytes() >= (1024ull << 20)) ? MAX(res_budget_pressure(res_alloc_bytes_total(), effective_working_set()), ram_limit_pressure()) : 0;
             int os_mp = mp_act_level() ? atomic_load_explicit(&g_mp_cur, memory_order_relaxed) : 0;
             if (bp >= 2 || (mp_act_level() && os_mp >= mp_act_level()))
                 (void)tu_pass_pressure(bp >= 3 || os_mp >= 2);
@@ -36115,7 +36158,7 @@ static uint32_t pso_cache_cap_for(uint64_t working_set, const char *env) {
 }
 static uint32_t pso_cache_cap(void) {
     if (g_pre_tool) return 0;
-    return pso_cache_cap_for(g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0, getenv("DM_PSO_CACHE_CAP"));
+    return pso_cache_cap_for(effective_working_set(), getenv("DM_PSO_CACHE_CAP"));
 }
 static uint32_t pso_cache_rotate_all(const char *why, int drain_warm_only) {
     uint32_t rp = 0, hy = 0, mtk = 0, cp = 0, pb = 0;

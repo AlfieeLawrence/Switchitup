@@ -268,6 +268,7 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     CALayer *_controls;                            // holds every control layer: hidden while a physical controller is connected or after a mapped keyboard key press until a direct screen touch (the view itself stays, for game touches)
     BOOL _padOff;                                  // virtual controls are hidden (physical controller connected, or hidden by keyboard use): touches go to the game unless a direct touch restores keyboard-hidden controls
     BOOL _padConnected;                            // a physical controller is connected (GameController or Switch 2 Bluetooth)
+    int _touchMode;                                // DM_TOUCH_CONTROLS: 0=auto, 1=always on, 2=always off
     BOOL _kbHidden;                                // a mapped physical keyboard key hid the virtual controls until the next direct screen touch or keyboard disconnect
     GCKeyboard *_keyboard;                         // coalesced physical keyboard (GameController)
     NSHashTable<id> *_textEditing;                 // active UITextField / UITextView editors; weak so a deallocated field never sticks editing on
@@ -317,6 +318,10 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
             [(UIView *)environment setNeedsLayout];
         }];
         self.multipleTouchEnabled = YES; self.opaque = NO; self.backgroundColor = UIColor.clearColor;
+        const char *tcm = getenv("DM_TOUCH_CONTROLS");
+        if (tcm && (!strcmp(tcm, "on") || !strcmp(tcm, "1"))) _touchMode = 1;
+        else if (tcm && (!strcmp(tcm, "off") || !strcmp(tcm, "2"))) _touchMode = 2;
+        else _touchMode = 0;
         const char *feedback = getenv("DM_TOUCH_HAPTICS");
         if (!feedback || atoi(feedback)) {
             _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
@@ -953,8 +958,14 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     [CATransaction commit];
 }
 
+- (void)setTouchControlsMode:(int)mode {
+    int clamped = (mode == 1 || mode == 2) ? mode : 0;
+    if (_touchMode == clamped) return;
+    _touchMode = clamped;
+    [self updateControlsVisibility];
+}
 - (void)updateControlsVisibility {
-    BOOL hidden = _padConnected || _kbHidden;
+    BOOL hidden = (_touchMode == 1) ? NO : ((_touchMode == 2) ? YES : (_padConnected || _kbHidden));
     if (_padOff == hidden) return;
     _padOff = hidden;
     _controls.hidden = hidden;
@@ -1365,32 +1376,28 @@ static void read_pad(GCController *c) {
 }
 // Returns YES on first registration, so a controller waiting to join is logged once.
 static int s2pad_blocked(void);
-static BOOL pad_listen(GCController *c) {
+static BOOL pad_listen_ex(GCController *c, BOOL force) {
     GCExtendedGamepad *g = c.extendedGamepad;
     if (g) {
         for (NSString *b in @[GCInputButtonHome, GCInputButtonShare]) c.physicalInputProfile.buttons[b].preferredSystemGestureState = GCSystemGestureStateDisabled;
-        // Capture / Share takes a clean in-game screenshot (front_ios.m front_screenshot_take) in place of the system gesture
         GCControllerButtonInput *share = c.physicalInputProfile.buttons[GCInputButtonShare];
-        if (share && !share.pressedChangedHandler) share.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
+        if (share && (force || !share.pressedChangedHandler)) share.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
             (void)b; (void)v;
-            // Capture / Share opens the in-game sidebar while a game is running. Screenshot stays on the sidebar.
             if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) dm_toggle_game_sidebar(); });
         };
         GCControllerButtonInput *home = c.physicalInputProfile.buttons[GCInputButtonHome];
-        if (home && !home.pressedChangedHandler) home.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
+        if (home && (force || !home.pressedChangedHandler)) home.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
             (void)b; (void)v;
-            // Xbox / Switch Home opens the in-game sidebar while a game is running, as far as iPadOS delivers the button.
             if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) dm_toggle_game_sidebar(); });
         };
-        if (g.valueChangedHandler) return NO;
+        if (!force && g.valueChangedHandler) return NO;
         g.valueChangedHandler = ^(GCExtendedGamepad *profile, GCControllerElement *el) {
             (void)el;
             if (profile.valueChangedHandler) read_pad(profile.controller);
         };
     } else {
-        // The system keeps Home and Capture for a lone Joy-Con, as before it had a game input route.
         GCControllerLiveInput *input = c.input;
-        if (input.elementValueDidChangeHandler) return NO;
+        if (!force && input.elementValueDidChangeHandler) return NO;
         __weak GCController *weak = c;
         input.elementValueDidChangeHandler = ^(id<GCDevicePhysicalInput> state, id<GCPhysicalInputElement> el) {
             (void)el;
@@ -1400,6 +1407,7 @@ static BOOL pad_listen(GCController *c) {
     }
     return YES;
 }
+static BOOL pad_listen(GCController *c) { return pad_listen_ex(c, NO); }
 static void pad_unlisten(GCController *c) {
     if (c.extendedGamepad) {
         c.extendedGamepad.valueChangedHandler = nil;
@@ -1408,8 +1416,9 @@ static void pad_unlisten(GCController *c) {
     } else pad_live_input(c).elementValueDidChangeHandler = nil;
 }
 void sw_gamepad_reattach_listeners(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ sw_gamepad_reattach_listeners(); }); return; }
     for (GCController *c in GCController.controllers) {
-        if (pad_usable(c)) pad_listen(c);
+        if (pad_usable(c)) pad_listen_ex(c, YES);
     }
 }
 static const char *pad_name(GCController *c) { return c.vendorName.UTF8String ?: "?"; }
@@ -1698,6 +1707,10 @@ UIView *dm_gamepad_view(CGRect frame) { DmGamepad *v = [[DmGamepad alloc] initWi
 void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arrange:layout]; }
 void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
 void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
+void dm_gamepad_touch_controls_mode(int mode) {
+    if ([NSThread isMainThread]) [g_view setTouchControlsMode:mode];
+    else dispatch_async(dispatch_get_main_queue(), ^{ [g_view setTouchControlsMode:mode]; });
+}
 bool dm_pad_tap(void) { return g_view && [g_view tapMode]; }
 bool dm_pad_tap_offered(void) { return dm_opmode() == 0; }
 void dm_pad_tap_set(bool on) { [g_view setTapMode:on]; }

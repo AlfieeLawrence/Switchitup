@@ -88,6 +88,8 @@ int sw_joycon_pair_state(void);
 void sw_set_selected_users(int primary_user_1based, int coop_user_1based);
 // Ensure DM_SAVE is initialized for a game title so AccountUsers can list/create users before launch.
 void sw_prepare_save_env_for_title(const char *title_id);
+// Ensures DM_USERS_FILE points to the shared console-wide switchitup.users registry.
+void sw_ensure_shared_users_env(void);
 
 void front_screenshot_take(void);
 

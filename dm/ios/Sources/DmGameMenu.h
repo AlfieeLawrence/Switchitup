@@ -29,6 +29,7 @@ void dm_pad_opacity_set(int pct);
 bool dm_pad_custom_changed(void);   // any touch customization differs from default
 void dm_pad_custom_reset(void);   // restores all touch customizations to defaults
 void dm_gamepad_touch_feedback(bool on);   // DM_TOUCH_HAPTICS
+void dm_gamepad_touch_controls_mode(int mode);   // DM_TOUCH_CONTROLS: 0=auto, 1=always on, 2=always off
 bool dm_setting_live(const char *env, const char *value);   // front_ios.m: value NULL asks whether the running game takes env at once; otherwise applies it
 #ifdef __cplusplus
 }

@@ -27,6 +27,11 @@
 #import "CloudSaves.h"
 
 void dm_gamepad_active(void);
+void sw_gamepad_reattach_listeners(void);
+void dm_audio_pause(int on);
+void dm_audren_pause(int on);
+void dm_gfx_suspend_memtrim(void);
+void dm_gfx_refresh_ram_limit(void);
 void dm_gamepad_inactive(void);
 #import "DmLayout.h"
 #import "DmGameMenu.h"
@@ -400,6 +405,8 @@ bool dm_setting_live(const char *env, const char *value) {
     if (!strcmp(env, "DM_ROTATION")) { if (value) dm_rotation_set(value); return true; }
     if (!strcmp(env, "DM_SHOW_FPS")) { if (value) [g_root showFPS:atoi(value) != 0]; return true; }
     if (!strcmp(env, "DM_TOUCH_HAPTICS")) { if (value) dm_gamepad_touch_feedback(atoi(value) != 0); return true; }
+    if (!strcmp(env, "DM_TOUCH_CONTROLS")) { if (value) { int m = (!strcmp(value, "on") || !strcmp(value, "1")) ? 1 : ((!strcmp(value, "off") || !strcmp(value, "2")) ? 2 : 0); dm_gamepad_touch_controls_mode(m); } return true; }
+    if (!strcmp(env, "DM_RAM_LIMIT_MB")) { dm_gfx_refresh_ram_limit(); return true; }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
     if (!strcmp(env, "DM_FPS_HOLD")) {
         if (value) {
@@ -1051,6 +1058,7 @@ int front_user_select(const front_user *users, int count, int allow_create, int 
         dispatch_semaphore_signal(done);
     });
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    dispatch_async(dispatch_get_main_queue(), ^{ if (!sw_game_is_suspended()) sw_gamepad_reattach_listeners(); });
     return result;
 }
 
@@ -1406,19 +1414,19 @@ static void sw_relaunch_then_exit(void *arg) {
             BOOL (*launchFn)(id, SEL, NSURL *) = (BOOL (*)(id, SEL, NSURL *))[lcShared methodForSelector:launchURLSel];
             launched = launchFn(lcShared, launchURLSel, url);
         }
+        if (!launched) {
+            [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+            launched = YES;
+        }
         LOG("front end: FlekDeck relaunch requested (%s) -> %d", url.absoluteString.UTF8String, (int)launched);
         dispatch_semaphore_signal(sem);
     });
-    // Wait until the main-queue request has actually been issued. A short wait could _exit before
-    // FlekDeck asked SpringBoard to reopen it.
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15ull * NSEC_PER_SEC))))
-        LOG("front end: FlekDeck relaunch request did not run on the main queue within 15 s");
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8ull * NSEC_PER_SEC))))
+        LOG("front end: FlekDeck relaunch request did not run on the main queue within 8 s");
     if (launched) {
-        // FlekDeck kills this process from the completion handler of openApplicationWithBundleIdentifier:
-        // (LCSharedUtils.m launchToGuestAppWithClassicMode:). That callback can lag when SpringBoard is busy,
-        // so keep the pending auto-launch marker and wait up to 20 s for SIGKILL before giving up.
-        for (int i = 0; i < 400; i++) usleep(50 * 1000);
-        LOG("front end: FlekDeck relaunch did not end this process within 20 s; exiting cleanly");
+        // Give FlekDeck/SpringBoard up to 6 s to reopen and terminate this process cleanly.
+        for (int i = 0; i < 120; i++) usleep(50 * 1000);
+        LOG("front end: FlekDeck relaunch did not end this process within 6 s; exiting cleanly");
     }
     sw_set_pending_autolaunch_title_id(NULL);
 }
@@ -1431,8 +1439,11 @@ static _Atomic uint64_t g_quit_timeout_ns = 15ull * NSEC_PER_SEC;
 static void ios_quit_finish(uint64_t gen) {
     if (atomic_load(&g_quit_gen) != gen || atomic_exchange(&g_quit_finishing, 1)) return;
     int do_relaunch = atomic_load(&g_quit_relaunch);
+    dm_audren_pause(1);
+    dm_audio_pause(1);
+    guest_clock_freeze_for(1, 1);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (!save_sync_flush(5000))
+        if (!save_sync_flush(4000))
             LOG("front end: the save did not reach the cloud before quitting; it goes at the next start");
         if (do_relaunch) {
             dm_host_shutdown_then("close software", sw_relaunch_then_exit, NULL);
@@ -1494,6 +1505,13 @@ void sw_close_active_game(void) {
         front_ios_close_game();
         return;
     }
+    if (atomic_exchange(&g_quit_started, 1)) return;
+    dm_gamepad_reset();
+    dm_gamepad_inactive();
+    dm_audren_pause(1);
+    dm_audio_pause(1);
+    dm_audio_suspend(1);
+    guest_clock_freeze_for(1, 1);
     bool relaunch = sw_can_relaunch_app();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         save_sync_flush(3000);
@@ -1541,12 +1559,18 @@ void front_ios_return_to_menu(void) {
     dm_gamepad_reset();
     dm_gamepad_inactive();
     dm_movie_active(0);
+    dm_focus_set(2);
     dm_focus_set(3);
+    // True console suspend: pause both audio renderer and audio output (no silent sink burning CPU, zero audio leak).
+    dm_audren_pause(1);
+    dm_audio_pause(1);
     g_audio_bg = 1;
     front_ios_audio_apply();
+    [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
     guest_clock_freeze_for(1, 1);
-    { extern void dm_gfx_memtrim(void); dm_gfx_memtrim(); }
+    // Drain GPU & park render threads first, then immediately trim reclaimable Metal caches/heaps/textures.
     dm_gfx_suspend(1);
+    dm_gfx_suspend_memtrim();
     g_root.game.hidden = YES;
     g_root.pad.hidden = YES;
     g_root.fps.hidden = YES;
@@ -1577,6 +1601,8 @@ void front_ios_resume_game(void) {
     const char *sf = getenv("DM_SHOW_FPS"); if (sf) dm_setting_live("DM_SHOW_FPS", sf);
     const char *rb = getenv("DM_RUMBLE"); if (rb) dm_setting_live("DM_RUMBLE", rb);
     const char *th = getenv("DM_TOUCH_HAPTICS"); if (th) dm_setting_live("DM_TOUCH_HAPTICS", th);
+    const char *tcm = getenv("DM_TOUCH_CONTROLS"); if (tcm) dm_setting_live("DM_TOUCH_CONTROLS", tcm);
+    const char *rl = getenv("DM_RAM_LIMIT_MB"); dm_setting_live("DM_RAM_LIMIT_MB", rl ? rl : "");
     const char *rt = getenv("DM_ROTATION"); if (rt) dm_setting_live("DM_ROTATION", rt);
     g_root.game.hidden = NO;
     g_root.pad.hidden = NO;
@@ -1585,9 +1611,17 @@ void front_ios_resume_game(void) {
     front_ios_audio_session();
     g_audio_bg = 0;
     front_ios_audio_apply();
-    dm_gamepad_active();
+    dm_audio_pause(0);
+    dm_audren_pause(0);
+    dm_focus_set(2);
     dm_focus_set(1);
     dm_movie_active(1);
+    dm_gamepad_active();
+    sw_gamepad_reattach_listeners();
+    // Re-attach once more on the next main-queue turn in case SwiftUI's .onDisappear detached SwitchitupPadNavigator after resume.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!sw_game_is_suspended()) sw_gamepad_reattach_listeners();
+    });
     front_ios_metrics_refresh();
     front_ios_bg_bar_refresh();
     UIApplication.sharedApplication.idleTimerDisabled = YES;
@@ -1706,7 +1740,7 @@ static void save_sync_background(void) {
 }
 
 void front_ios_focus_event(int ev) {
-    if (!g_layer) return;
+    if (!g_layer || sw_game_is_suspended()) return;
     switch (ev) {
         case 0: dm_movie_active(0); dm_gamepad_inactive(); dm_focus_set(2); break;
         case 1:
@@ -1723,7 +1757,7 @@ void front_ios_focus_event(int ev) {
             UIApplication.sharedApplication.idleTimerDisabled = YES;
             if (g_audio_intr) { LOG("audio session: active again with no interruption-ended notice; resuming"); g_audio_intr = 0; g_session_off = 1; }
             if (g_session_off) front_ios_audio_session();
-            front_ios_audio_apply(); dm_gamepad_active(); dm_focus_set(1); dm_movie_active(1);
+            front_ios_audio_apply(); dm_gamepad_active(); sw_gamepad_reattach_listeners(); dm_focus_set(1); dm_movie_active(1);
             dm_prewarm_upload_schedule();
             break;
     }

@@ -371,6 +371,7 @@ int sw_launch_game_package_ex(const char *local_pkg_dir,
     atomic_store(&g_external_disconnect_notified, 0);
     pthread_mutex_unlock(&g_sw_mu);
 
+    sw_ensure_shared_users_env();
     // 5. Launch host preload & guest thread
     front_ios_start_guest_thread(dmDir.fileSystemRepresentation);
     return 1;
@@ -398,6 +399,30 @@ void sw_set_saves_root(const char *path) {
     }
 }
 
+extern unsigned dm_account_users_reload(void);
+
+void sw_ensure_shared_users_env(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!docs.length) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *custom = [NSUserDefaults.standardUserDefaults stringForKey:@"sw.saves.root"];
+    NSString *savesRoot = (custom.length > 0) ? custom : [docs stringByAppendingPathComponent:@"Saves"];
+    [fm createDirectoryAtPath:savesRoot withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *sharedUsers = [savesRoot stringByAppendingPathComponent:@"switchitup.users"];
+    // One-time migration: if switchitup.users doesn't exist yet, adopt any existing per-game *.users registry.
+    if (![fm fileExistsAtPath:sharedUsers]) {
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:savesRoot error:nil];
+        for (NSString *item in items) {
+            if ([item hasSuffix:@".users"] && ![item isEqualToString:@"switchitup.users"]) {
+                NSString *src = [savesRoot stringByAppendingPathComponent:item];
+                if ([fm copyItemAtPath:src toPath:sharedUsers error:nil]) break;
+            }
+        }
+    }
+    setenv("DM_USERS_FILE", sharedUsers.fileSystemRepresentation, 1);
+    dm_account_users_reload();
+}
+
 void sw_prepare_save_env_for_title(const char *title_id) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     if (!docs.length) return;
@@ -406,6 +431,7 @@ void sw_prepare_save_env_for_title(const char *title_id) {
     NSString *saveDir = resolve_saves_dir(docs, tid);
     [fm createDirectoryAtPath:saveDir withIntermediateDirectories:YES attributes:nil error:nil];
     setenv("DM_SAVE", saveDir.fileSystemRepresentation, 1);
+    sw_ensure_shared_users_env();
 }
 
 void sw_set_selected_users(int primary_user_1based, int coop_user_1based) {
