@@ -209,9 +209,22 @@ struct SwitchitupRootView: View {
             if let errMsg = launchError {
                 SwitchLaunchErrorOverlay(
                     message: errMsg,
+                    canStageFlekDeck: library.isAppFrameworksWritable,
                     canForceSign: launchErrorPkg != nil && !(launchErrorPkg?.isLegacyEmbedded ?? true),
                     hasCert: sw_signer_has_certificate(),
                     pad: pad,
+                    onStageAllForFlekDeck: {
+                        let res = library.stageAllGameCodeIntoAppBundle()
+                        signerRefreshTick += 1
+                        launchError = nil
+                        launchErrorPkg = nil
+                        let total = res.staged + res.upToDate
+                        if res.failed.isEmpty {
+                            library.statusBanner = "Staged \(total) game(s) into Switchitup.app/Frameworks! Switch to FlekDeck, long-press Switchitup, and tap Force Sign — FlekDeck will sign Switchitup and all \(total) game(s) together."
+                        } else {
+                            library.statusBanner = "Staged \(res.staged) game(s); failed: \(res.failed.joined(separator: "; "))"
+                        }
+                    },
                     onClose: {
                         launchError = nil
                         launchErrorPkg = nil
@@ -648,7 +661,17 @@ struct SwitchitupRootView: View {
         case .openSettings:
             screen = .settings(titleID: pkg.titleID, category: .performance, returnToGame: pkg)
         case .forceSign:
-            forceSignGame(pkg, retryLaunch: false)
+            if library.isAppFrameworksWritable && !sw_signer_has_certificate() {
+                do {
+                    _ = try library.stageGameCodeIntoAppBundle(pkg)
+                    signerRefreshTick += 1
+                    library.statusBanner = "Staged \(pkg.name) into Switchitup.app/Frameworks! Switch to FlekDeck, long-press Switchitup, and tap Force Sign."
+                } catch {
+                    library.statusBanner = "Could not stage game code: \(error.localizedDescription)"
+                }
+            } else {
+                forceSignGame(pkg, retryLaunch: false)
+            }
         case .moveGame:
             if isSuspended || activeSuspendedTitleID != nil {
                 launchError = "Close the running game first before moving it."
@@ -842,26 +865,30 @@ struct SwitchitupRootView: View {
 
         case .forceSign:
             let dylibPath = pkg.directoryURL.appendingPathComponent("code/game.dylib").path
-            let fwBundled: Bool = {
-                guard let fw = Bundle.main.privateFrameworksURL else { return false }
-                let fm = FileManager.default
-                return fm.fileExists(atPath: fw.appendingPathComponent("swgame_\(pkg.titleID.uppercased()).dylib").path)
-                    || fm.fileExists(atPath: fw.appendingPathComponent("swgame_\(pkg.titleID).dylib").path)
-            }()
+            let stageStatus = library.bundleCodeStatus(for: pkg)
             let alreadySigned = sw_signer_is_signed_for_current_cert(dylibPath, pkg.titleID)
             let _ = signerRefreshTick
+            let isReady = (stageStatus == .bundledUpToDate || alreadySigned)
             Button { triggerGameDetailAction(action, pkg: pkg) } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: (fwBundled || alreadySigned) ? "checkmark.seal.fill" : "signature")
-                        .foregroundStyle((fwBundled || alreadySigned) ? SwitchTheme.mint : SwitchTheme.cyanDeep)
+                    Image(systemName: isReady ? "checkmark.seal.fill" : "signature")
+                        .foregroundStyle(isReady ? SwitchTheme.mint : SwitchTheme.cyanDeep)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(fwBundled ? "Game Code: Bundled in App (FlekDeck Auto-Signed ✓)" : (alreadySigned ? "Force Sign Game Code (Signed ✓)" : "Force Sign Game Code (Optional .p12)"))
+                        Text(stageStatus == .bundledUpToDate
+                             ? "Game Code Staged in App Bundle ✓"
+                             : (stageStatus == .bundledOutdated
+                                ? "Update Staged Game Code for FlekDeck"
+                                : (library.isAppFrameworksWritable
+                                   ? "Stage Game Code for FlekDeck Force Sign"
+                                   : (alreadySigned ? "Force Sign Game Code (Signed ✓)" : "Force Sign Game Code (Optional .p12)"))))
                             .font(.subheadline.weight(.semibold)).foregroundStyle(SwitchTheme.ink)
-                        Text(fwBundled
-                             ? "Signed automatically by FlekDeck inside Switchitup.app/Frameworks — ready to play with no .p12."
-                             : (sw_signer_has_certificate()
-                                ? (alreadySigned ? "Signed with your Keychain certificate. Press A to re-sign." : "Signs the small local game.dylib with your Keychain certificate.")
-                                : "No .p12? Use 'Pack IPA with Game Code' in the Windows PC Panel (~2 s) so FlekDeck signs it automatically."))
+                        Text(stageStatus == .bundledUpToDate
+                             ? "In Switchitup.app/Frameworks — Force Sign Switchitup in FlekDeck to sign all games together (press A to re-stage)."
+                             : (library.isAppFrameworksWritable
+                                ? "Copies only the small code file into Switchitup.app/Frameworks, then Force Sign Switchitup in FlekDeck (no .p12 needed)."
+                                : (sw_signer_has_certificate()
+                                   ? "Signs local game.dylib with your Keychain certificate."
+                                   : "Use Licence Builder in the PC Panel (or import a .p12 in Settings).")))
                             .font(.caption).foregroundStyle(SwitchTheme.muted)
                     }
                     Spacer()
@@ -1136,6 +1163,40 @@ struct SwitchitupRootView: View {
             onAddExternalPackage: { pickingExternalPackageFolder = true },
             onChooseSavesFolder: { pickingSavesFolder = true },
             onMoveSavesFolder: { pickingMoveSavesFolder = true },
+            onStageAllForFlekDeck: {
+                let res = library.stageAllGameCodeIntoAppBundle()
+                signerRefreshTick += 1
+                let total = res.staged + res.upToDate
+                if res.failed.isEmpty {
+                    storageBanner = "Staged/verified \(total) game(s) in Switchitup.app/Frameworks! Switch to FlekDeck, long-press Switchitup, and tap Force Sign to sign all games together."
+                } else {
+                    storageBanner = "Staged \(res.staged) game(s); failed: \(res.failed.joined(separator: "; "))"
+                }
+            },
+            onRefreshAllSignedGames: {
+                guard sw_signer_has_certificate() else {
+                    storageBanner = "Import your renewed .p12 certificate first."
+                    return
+                }
+                var ok = 0
+                var errs: [String] = []
+                for pkg in library.games where !pkg.isLegacyEmbedded {
+                    let dylibPath = pkg.directoryURL.appendingPathComponent("code/game.dylib").path
+                    guard FileManager.default.fileExists(atPath: dylibPath) else { continue }
+                    var errBuf = [CChar](repeating: 0, count: 512)
+                    if sw_signer_sign_dylib(dylibPath, pkg.titleID, &errBuf, errBuf.count) != 0 {
+                        ok += 1
+                    } else {
+                        errs.append("\(pkg.name): \(String(cString: errBuf))")
+                    }
+                }
+                signerRefreshTick += 1
+                if errs.isEmpty {
+                    storageBanner = "Refreshed signatures for \(ok) game(s). Game data, external links, saves & caches were preserved."
+                } else {
+                    storageBanner = "Refreshed \(ok) game(s); errors: \(errs.joined(separator: "; "))"
+                }
+            },
             onImportP12: { pickingP12File = true },
             onImportProvision: { pickingProvisionFile = true },
             onClearSigningCert: {
@@ -1534,6 +1595,8 @@ private struct SwitchSettingsPane: View {
     let onAddExternalPackage: () -> Void
     let onChooseSavesFolder: () -> Void
     let onMoveSavesFolder: () -> Void
+    let onStageAllForFlekDeck: () -> Void
+    let onRefreshAllSignedGames: () -> Void
     let onImportP12: () -> Void
     let onImportProvision: () -> Void
     let onClearSigningCert: () -> Void
@@ -1713,7 +1776,7 @@ private struct SwitchSettingsPane: View {
         case .memory: return 2
         case .localPlay: return 2
         case .controls: return 12
-        case .advanced: return 8
+        case .advanced: return 10
         }
     }
 
@@ -1916,10 +1979,12 @@ private struct SwitchSettingsPane: View {
             case 1: onMoveSavesFolder()
             case 2: onAddExternalPackage()
             case 3: onPickPackage()
-            case 4: onImportP12()
-            case 5: onImportProvision()
-            case 6: onClearSigningCert()
-            case 7: resetToDefaults()
+            case 4: onStageAllForFlekDeck()
+            case 5: onImportP12()
+            case 6: onRefreshAllSignedGames()
+            case 7: onImportProvision()
+            case 8: onClearSigningCert()
+            case 9: resetToDefaults()
             default: break
             }
         }
@@ -2395,22 +2460,26 @@ private struct SwitchSettingsPane: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 let _ = signerRefreshTick
-                let certSummary: String = {
-                    var buf = [CChar](repeating: 0, count: 256)
-                    sw_signer_cert_summary(&buf, buf.count)
-                    let str = String(cString: buf)
-                    return str.isEmpty ? "Not configured (import your .p12 to Force Sign game.dylib inside FlekDeck / LiveContainer)" : str
-                }()
-                Text("In-App Game Code Signing (iOS Keychain)").font(.headline)
-                Text(certSummary).font(.caption).foregroundStyle(SwitchTheme.muted)
+                let missingCount = library.gamesNeedingBundleStageCount
+                Text("FlekDeck / LiveContainer Signing (No Certificate Needed)").font(.headline)
+                Text(library.isAppFrameworksWritable
+                     ? (missingCount == 0
+                        ? "All installed games' small code files are staged in Switchitup.app/Frameworks. Force Sign Switchitup in FlekDeck to sign Switchitup and all games together."
+                        : "\(missingCount) installed game(s) need staging in Switchitup.app/Frameworks (e.g. after an app update or new game). Press below, then Force Sign Switchitup in FlekDeck.")
+                     : "Direct install detected (read-only app bundle). Use Licence Builder in the Windows PC Panel or optional .p12 signing below.")
+                    .font(.caption).foregroundStyle(missingCount > 0 ? SwitchTheme.amber : SwitchTheme.muted)
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 14))
 
-            Button(action: onImportP12) {
+            Button(action: onStageAllForFlekDeck) {
                 HStack {
-                    Label("Import Signing Certificate (.p12)…", systemImage: "key.fill")
+                    let missingCount = library.gamesNeedingBundleStageCount
+                    Label(missingCount > 0
+                          ? "Restore / Stage All Game Code for FlekDeck (\(missingCount) pending)"
+                          : "Re-Stage All Installed Games for FlekDeck Force Sign",
+                          systemImage: "arrow.triangle.2.circlepath")
                         .font(.subheadline.weight(.bold)).foregroundStyle(.white)
                     Spacer()
                 }
@@ -2421,9 +2490,33 @@ private struct SwitchSettingsPane: View {
             .buttonStyle(.plain)
             .id("srow_4")
 
-            Button(action: onImportProvision) {
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                let _ = signerRefreshTick
+                let certSummary: String = {
+                    var buf = [CChar](repeating: 0, count: 256)
+                    sw_signer_cert_summary(&buf, buf.count)
+                    let str = String(cString: buf)
+                    return str.isEmpty ? "Optional: import your own .p12 if you have a personal signing certificate (e.g. direct installs)" : str
+                }()
+                let teamWarn: String? = {
+                    var buf = [CChar](repeating: 0, count: 512)
+                    return sw_signer_team_mismatch_warning(&buf, buf.count) ? String(cString: buf) : nil
+                }()
+                Text("Optional: Personal Signing Certificate (.p12)").font(.headline)
+                Text(certSummary).font(.caption).foregroundStyle(sw_signer_has_certificate() ? SwitchTheme.mint : SwitchTheme.muted)
+                if let tw = teamWarn {
+                    Text("⚠️ \(tw)").font(.caption).foregroundStyle(SwitchTheme.amber)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 14))
+
+            Button(action: onImportP12) {
                 HStack {
-                    Label("Import Provisioning Profile (.mobileprovision, Optional)…", systemImage: "doc.badge.gearshape")
+                    Label("Import / Renew Signing Certificate (.p12)…", systemImage: "key.fill")
                         .font(.subheadline.weight(.bold)).foregroundStyle(SwitchTheme.ink)
                     Spacer()
                 }
@@ -2434,6 +2527,32 @@ private struct SwitchSettingsPane: View {
             .buttonStyle(.plain)
             .id("srow_5")
 
+            Button(action: onRefreshAllSignedGames) {
+                HStack {
+                    Label("Refresh All Signed Games (Re-sign Code Only)", systemImage: "arrow.clockwise.circle.fill")
+                        .font(.subheadline.weight(.bold)).foregroundStyle(.white)
+                    Spacer()
+                }
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .background(sw_signer_has_certificate() ? SwitchTheme.cyan : SwitchTheme.muted.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 6 ? SwitchTheme.ink : Color.clear, lineWidth: 3))
+            }
+            .buttonStyle(.plain)
+            .id("srow_6")
+
+            Button(action: onImportProvision) {
+                HStack {
+                    Label("Import Provisioning Profile (.mobileprovision, Optional)…", systemImage: "doc.badge.gearshape")
+                        .font(.subheadline.weight(.bold)).foregroundStyle(SwitchTheme.ink)
+                    Spacer()
+                }
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .background(SwitchTheme.surfaceAlt, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 7 ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focusInDetail && focusedRow == 7 ? 3 : 1))
+            }
+            .buttonStyle(.plain)
+            .id("srow_7")
+
             Button(action: onClearSigningCert) {
                 HStack {
                     Label("Remove Stored Signing Certificate", systemImage: "trash")
@@ -2442,10 +2561,10 @@ private struct SwitchSettingsPane: View {
                 }
                 .padding(.horizontal, 18).padding(.vertical, 12)
                 .background(SwitchTheme.coral.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 6 ? SwitchTheme.coral : SwitchTheme.coral.opacity(0.35), lineWidth: focusInDetail && focusedRow == 6 ? 3 : 1))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 8 ? SwitchTheme.coral : SwitchTheme.coral.opacity(0.35), lineWidth: focusInDetail && focusedRow == 8 ? 3 : 1))
             }
             .buttonStyle(.plain)
-            .id("srow_6")
+            .id("srow_8")
 
             Divider()
 
@@ -2458,10 +2577,10 @@ private struct SwitchSettingsPane: View {
                 }
                 .padding(.horizontal, 18).padding(.vertical, 12)
                 .background(SwitchTheme.coral, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 7 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(focusInDetail && focusedRow == 9 ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
             }
             .buttonStyle(.plain)
-            .id("srow_7")
+            .id("srow_9")
         }
     }
 
@@ -3140,18 +3259,27 @@ private struct SwitchMoveProgressOverlay: View {
 
 private struct SwitchLaunchErrorOverlay: View {
     let message: String
+    let canStageFlekDeck: Bool
     let canForceSign: Bool
     let hasCert: Bool
     @ObservedObject var pad: SwitchitupPadNavigator
+    let onStageAllForFlekDeck: () -> Void
     let onClose: () -> Void
     let onForceSignAndRetry: () -> Void
 
-    @State private var focusedBtn: Int = 0   // 0 = Force Sign (when available), 1 = Close (B)
+    @State private var focusedBtn: Int = 0
+    private var actions: [String] {
+        var list: [String] = []
+        if canStageFlekDeck { list.append("stage") }
+        if canForceSign { list.append("sign") }
+        list.append("close")
+        return list
+    }
 
     var body: some View {
         ZStack {
             Color.black.opacity(0.6).ignoresSafeArea().onTapGesture { onClose() }
-            VStack(spacing: 18) {
+            VStack(spacing: 14) {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.title2).foregroundStyle(SwitchTheme.amber)
@@ -3161,40 +3289,60 @@ private struct SwitchLaunchErrorOverlay: View {
                 Text(message)
                     .font(.subheadline).foregroundStyle(SwitchTheme.muted)
                     .multilineTextAlignment(.center)
-                HStack(spacing: 14) {
-                    if canForceSign {
-                        Button(action: onForceSignAndRetry) {
-                            Label(hasCert ? "Force Sign & Retry" : "Import .p12 & Sign", systemImage: "signature")
-                                .font(.headline.weight(.bold)).foregroundStyle(.white)
-                                .frame(maxWidth: .infinity).padding(.vertical, 13)
-                                .background(SwitchTheme.cyan, in: Capsule())
-                                .overlay(Capsule().stroke(focusedBtn == 0 ? SwitchTheme.ink : Color.clear, lineWidth: 3))
+                if canStageFlekDeck {
+                    Text("FlekDeck steps: 1) Press 'Stage All Games' below  •  2) Switch to FlekDeck, long-press Switchitup & tap Force Sign  •  3) Relaunch Switchitup.")
+                        .font(.caption.weight(.medium)).foregroundStyle(SwitchTheme.cyanDeep)
+                        .multilineTextAlignment(.center)
+                }
+                VStack(spacing: 10) {
+                    ForEach(Array(actions.enumerated()), id: \.offset) { idx, act in
+                        if act == "stage" {
+                            Button(action: onStageAllForFlekDeck) {
+                                Label("Stage All Games for FlekDeck Force Sign (No .p12)", systemImage: "checkmark.shield.fill")
+                                    .font(.headline.weight(.bold)).foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 12)
+                                    .background(SwitchTheme.cyan, in: Capsule())
+                                    .overlay(Capsule().stroke(focusedBtn == idx ? SwitchTheme.ink : Color.clear, lineWidth: 3))
+                            }
+                            .buttonStyle(.plain)
+                        } else if act == "sign" {
+                            Button(action: onForceSignAndRetry) {
+                                Label(hasCert ? "Optional: Force Sign with .p12 & Retry" : "Optional: Import .p12 & Sign", systemImage: "signature")
+                                    .font(.subheadline.weight(.semibold)).foregroundStyle(SwitchTheme.ink)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 11)
+                                    .background(SwitchTheme.surfaceAlt, in: Capsule())
+                                    .overlay(Capsule().stroke(focusedBtn == idx ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Button(action: onClose) {
+                                Text("Close (B)")
+                                    .font(.subheadline.weight(.semibold)).foregroundStyle(SwitchTheme.ink)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 11)
+                                    .background(SwitchTheme.surfaceAlt, in: Capsule())
+                                    .overlay(Capsule().stroke(focusedBtn == idx ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
-                    Button(action: onClose) {
-                        Text("Close (B)")
-                            .font(.headline).foregroundStyle(SwitchTheme.ink)
-                            .frame(maxWidth: .infinity).padding(.vertical, 13)
-                            .background(SwitchTheme.surfaceAlt, in: Capsule())
-                            .overlay(Capsule().stroke((!canForceSign || focusedBtn == 1) ? SwitchTheme.cyan : Color.clear, lineWidth: 3))
-                    }
-                    .buttonStyle(.plain)
                 }
             }
-            .padding(28)
+            .padding(26)
             .frame(maxWidth: 560)
             .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).stroke(SwitchTheme.border, lineWidth: 1))
             .shadow(color: .black.opacity(0.25), radius: 28, y: 12)
         }
         .onReceive(pad.commands) { cmd in
+            let maxIdx = max(0, actions.count - 1)
             switch cmd {
             case .back: onClose()
-            case .left, .up: if canForceSign { focusedBtn = 0 }
-            case .right, .down: focusedBtn = 1
+            case .left, .up: focusedBtn = max(0, focusedBtn - 1)
+            case .right, .down: focusedBtn = min(maxIdx, focusedBtn + 1)
             case .confirm:
-                if canForceSign && focusedBtn == 0 { onForceSignAndRetry() }
+                let act = actions[min(focusedBtn, maxIdx)]
+                if act == "stage" { onStageAllForFlekDeck() }
+                else if act == "sign" { onForceSignAndRetry() }
                 else { onClose() }
             default: break
             }

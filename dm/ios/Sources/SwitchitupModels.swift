@@ -59,6 +59,13 @@ struct SwitchUpdateManifest: Codable {
     let notes: String?
 }
 
+enum SwitchBundleCodeStatus: Equatable {
+    case bundledUpToDate
+    case bundledOutdated
+    case missingFromBundle
+    case noLocalCode
+}
+
 enum SwitchGameStorageKind: String, Codable, Hashable {
     case internalStorage = "internal"
     case externalDrive = "external"
@@ -489,6 +496,9 @@ final class SwitchLibraryStore: ObservableObject {
         let extra = hasInternal ? " (Your internal copy and saves were kept.)" : " (RomFS & shaders read directly from \(vol).)"
         statusBanner = "Added \(man.name) from external drive\(extra)"
         reload()
+        if isAppFrameworksWritable, let linked = games.first(where: { $0.titleID.caseInsensitiveCompare(man.title_id) == .orderedSame }) {
+            _ = try? stageGameCodeIntoAppBundle(linked)
+        }
     }
 
     func reconnectExternalPackage(titleID: String, pickedURL: URL) {
@@ -559,10 +569,104 @@ final class SwitchLibraryStore: ObservableObject {
         return (localDir, dataDir)
     }
 
+    // MARK: - FlekDeck / LiveContainer Frameworks/ Staging (No Certificate Required)
+
+    var isAppFrameworksWritable: Bool {
+        guard let fw = Bundle.main.privateFrameworksURL else { return false }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: fw.path) { return fm.isWritableFile(atPath: fw.path) }
+        return fm.isWritableFile(atPath: Bundle.main.bundleURL.path)
+    }
+
+    func bundledFrameworkURL(forTitleID titleID: String) -> URL? {
+        guard let fw = Bundle.main.privateFrameworksURL else { return nil }
+        return fw.appendingPathComponent("swgame_\(titleID.uppercased()).dylib")
+    }
+
+    private func localDylibFingerprint(at url: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mt = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(sz):\(Int64(mt))"
+    }
+
+    func bundleCodeStatus(for pkg: SwitchGamePackage) -> SwitchBundleCodeStatus {
+        guard !pkg.isLegacyEmbedded else { return .bundledUpToDate }
+        let localDylib = pkg.directoryURL.appendingPathComponent("code/game.dylib")
+        guard FileManager.default.fileExists(atPath: localDylib.path) else { return .noLocalCode }
+        guard let fwURL = bundledFrameworkURL(forTitleID: pkg.titleID),
+              FileManager.default.fileExists(atPath: fwURL.path) else {
+            return .missingFromBundle
+        }
+        let key = "sw.bundle_stage.\(pkg.titleID.uppercased())"
+        let recorded = UserDefaults.standard.string(forKey: key)
+        if let rec = recorded, let cur = localDylibFingerprint(at: localDylib), rec != cur {
+            return .bundledOutdated
+        }
+        return .bundledUpToDate
+    }
+
+    var gamesNeedingBundleStageCount: Int {
+        games.filter { pkg in
+            let st = bundleCodeStatus(for: pkg)
+            return st == .missingFromBundle || st == .bundledOutdated
+        }.count
+    }
+
+    @discardableResult
+    func stageGameCodeIntoAppBundle(_ pkg: SwitchGamePackage) throws -> URL {
+        guard let fwDir = Bundle.main.privateFrameworksURL,
+              let dst = bundledFrameworkURL(forTitleID: pkg.titleID) else {
+            throw NSError(domain: "Switchitup", code: 70, userInfo: [NSLocalizedDescriptionKey: "App Frameworks folder is unavailable."])
+        }
+        let localDylib = pkg.directoryURL.appendingPathComponent("code/game.dylib")
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: localDylib.path) else {
+            throw NSError(domain: "Switchitup", code: 71, userInfo: [NSLocalizedDescriptionKey: "No local code/game.dylib found for \(pkg.name)."])
+        }
+        try fm.createDirectory(at: fwDir, withIntermediateDirectories: true)
+        let tmp = fwDir.appendingPathComponent(".swgame_\(pkg.titleID.uppercased()).tmp")
+        try? fm.removeItem(at: tmp)
+        try fm.copyItem(at: localDylib, to: tmp)
+        if fm.fileExists(atPath: dst.path) {
+            _ = try fm.replaceItemAt(dst, withItemAt: tmp)
+        } else {
+            try fm.moveItem(at: tmp, to: dst)
+        }
+        if let fp = localDylibFingerprint(at: localDylib) {
+            UserDefaults.standard.set(fp, forKey: "sw.bundle_stage.\(pkg.titleID.uppercased())")
+        }
+        return dst
+    }
+
+    func removeBundledGameCode(forTitleID titleID: String) {
+        guard let dst = bundledFrameworkURL(forTitleID: titleID) else { return }
+        try? FileManager.default.removeItem(at: dst)
+        UserDefaults.standard.removeObject(forKey: "sw.bundle_stage.\(titleID.uppercased())")
+    }
+
+    func stageAllGameCodeIntoAppBundle() -> (staged: Int, upToDate: Int, failed: [String]) {
+        var staged = 0, upToDate = 0
+        var failed: [String] = []
+        for pkg in games where !pkg.isLegacyEmbedded {
+            let st = bundleCodeStatus(for: pkg)
+            if st == .bundledUpToDate { upToDate += 1; continue }
+            if st == .noLocalCode { continue }
+            do {
+                _ = try stageGameCodeIntoAppBundle(pkg)
+                staged += 1
+            } catch {
+                failed.append("\(pkg.name): \(error.localizedDescription)")
+            }
+        }
+        return (staged, upToDate, failed)
+    }
+
     /// Removes a game from the library. For external games, NEVER deletes any files on the external drive;
     /// only removes the library entry and its small local cache. Saves are ALWAYS preserved.
     func removeGameFromLibrary(_ pkg: SwitchGamePackage) {
         let fm = FileManager.default
+        removeBundledGameCode(forTitleID: pkg.titleID)
         if pkg.isExternal {
             if let open = activeExternalScopes.removeValue(forKey: pkg.titleID) {
                 open.stopAccessingSecurityScopedResource()
@@ -645,6 +749,9 @@ final class SwitchLibraryStore: ObservableObject {
         let ver = man.version ?? "1.0.0"
         statusBanner = "Imported \(man.name) (Ver. \(ver)) to iPad storage."
         reload()
+        if isAppFrameworksWritable, let imported = games.first(where: { $0.titleID.caseInsensitiveCompare(man.title_id) == .orderedSame }) {
+            _ = try? stageGameCodeIntoAppBundle(imported)
+        }
     }
 
     private static func updateManifestVersion(in target: URL, upd: SwitchUpdateManifest) {
@@ -1497,61 +1604,3 @@ final class SwitchControllerStore: ObservableObject {
         observers.append(nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in self?.refresh() })
         observers.append(nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in self?.refresh() })
     }
-
-    func stopObserving() {
-        let nc = NotificationCenter.default
-        for o in observers { nc.removeObserver(o) }
-        observers.removeAll()
-    }
-
-    func toggleSplit() {
-        let next = !isSplit
-        sw_joycon_split_mode_set(next ? 1 : 0)
-        refresh()
-    }
-
-    func refresh() {
-        pairState = Int(sw_joycon_pair_state())
-        isSplit = sw_joycon_split_mode_get() != 0
-        var out: [SwitchPadSlot] = []
-        let pads = GCController.controllers()
-
-        if pairState == 2 && isSplit, let combined = pads.first(where: { ($0.productCategory).contains("Joy-Con") }) {
-            let bat = combined.battery.map { Int($0.batteryLevel * 100) }
-            out.append(SwitchPadSlot(id: 0, playerNumber: 1, name: "Joy-Con (L) Sideways", style: .joyConL, connected: true, batteryPct: bat, detail: "Software Split • Left Stick + D-Pad"))
-            out.append(SwitchPadSlot(id: 1, playerNumber: 2, name: "Joy-Con (R) Sideways", style: .joyConR, connected: true, batteryPct: bat, detail: "Software Split • Right Stick + ABXY"))
-        } else {
-            for (idx, c) in pads.prefix(4).enumerated() {
-                let style = classify(c)
-                let bat = c.battery.map { Int($0.batteryLevel * 100) }
-                let detail: String
-                switch style {
-                case .joyConL, .joyConR: detail = isSplit ? "Sideways • SL/SR Active" : "Paired Dual Joy-Con"
-                case .joyConPair: detail = "Dual Joy-Con Pair"
-                case .xbox: detail = "Bluetooth • Rumble Ready"
-                case .playstation: detail = "Bluetooth • Motion & Rumble"
-                case .pro: detail = "Nintendo Pro Controller"
-                case .generic: detail = "Extended Gamepad"
-                }
-                out.append(SwitchPadSlot(id: idx, playerNumber: idx + 1, name: c.vendorName ?? c.productCategory, style: style, connected: true, batteryPct: bat, detail: detail))
-            }
-        }
-        while out.count < 4 {
-            let p = out.count + 1
-            out.append(SwitchPadSlot(id: out.count, playerNumber: p, name: p == 4 ? "Touch / Virtual Gamepad" : "Empty Slot", style: .generic, connected: false, batteryPct: nil, detail: p == 4 ? "Auto-hides when pad active" : "Hold Sync to pair"))
-        }
-        slots = out
-    }
-
-    private func classify(_ c: GCController) -> SwitchPadStyle {
-        let cat = c.productCategory.lowercased()
-        let ven = (c.vendorName ?? "").lowercased()
-        if cat.contains("joy-con (l/r)") || (cat.contains("joy-con") && c.extendedGamepad != nil) { return .joyConPair }
-        if cat.contains("joy-con (l)") { return .joyConL }
-        if cat.contains("joy-con (r)") { return .joyConR }
-        if cat.contains("xbox") || ven.contains("xbox") || ven.contains("microsoft") { return .xbox }
-        if cat.contains("dualsense") || cat.contains("dualshock") || ven.contains("sony") || ven.contains("playstation") { return .playstation }
-        if cat.contains("pro controller") || ven.contains("nintendo") { return .pro }
-        return .generic
-    }
-}

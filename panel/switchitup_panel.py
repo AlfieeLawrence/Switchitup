@@ -741,6 +741,255 @@ def run_pack_code_ipa_job(payload: dict) -> str:
     return start_job("Pack IPA with Game Code (FlekDeck Auto-Sign)", work)
 
 
+LICENCE_CFG_PATH = PANEL_DIR / "licence_builder_config.json"
+
+PUSH_SINGLE_FILE_PY = r'''
+import os, sys, asyncio
+from pathlib import Path
+from pymobiledevice3.lockdown import create_using_usbmux
+from pymobiledevice3.services.house_arrest import HouseArrestService
+
+bundle_id, local_file, remote_path = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+udid = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else None
+
+async def main():
+    ld = await create_using_usbmux(serial=udid) if udid else await create_using_usbmux()
+    ha = HouseArrestService(ld, bundle_id=bundle_id, documents_only=True)
+    parent = os.path.dirname(remote_path)
+    if parent:
+        try: ha.makedirs(parent)
+        except Exception: pass
+    total = local_file.stat().st_size
+    chunk = 4 * 1024 * 1024
+    print(f"Streaming {local_file.name} ({total/1048576:.1f} MB) -> {bundle_id}:{remote_path}", flush=True)
+    h = ha.fopen(remote_path, "wb")
+    sent = 0
+    try:
+        with local_file.open("rb") as f:
+            while True:
+                buf = f.read(chunk)
+                if not buf: break
+                ha.fwrite(h, buf)
+                sent += len(buf)
+                pct = int((sent * 100) / max(1, total))
+                print(f"  {pct}% ({sent/1048576:.1f} / {total/1048576:.1f} MB)", flush=True)
+    finally:
+        ha.fclose(h)
+    st = ha.stat(remote_path)
+    if int(st.get("st_size", -1)) != total:
+        raise RuntimeError(f"Size mismatch: expected {total}, got {st.get('st_size')}")
+    print(f"VERIFIED: {remote_path} ({total:,} bytes)", flush=True)
+
+asyncio.run(main())
+'''
+
+
+def load_licence_config() -> dict:
+    if LICENCE_CFG_PATH.is_file():
+        try:
+            return json.loads(LICENCE_CFG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"selected_folders": None, "base_ipa": ""}
+
+
+def save_licence_config(selected_folders: list[str] | None = None, base_ipa: str | None = None) -> dict:
+    cfg = load_licence_config()
+    if selected_folders is not None:
+        cfg["selected_folders"] = list(selected_folders)
+    if base_ipa is not None:
+        cfg["base_ipa"] = base_ipa
+    LICENCE_CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return cfg
+
+
+def find_default_base_ipa(override: str = "") -> Path | None:
+    candidates = []
+    if override.strip():
+        candidates.append(Path(override.strip()))
+    candidates += sorted(OUT_DIR.glob("Switchitup*.ipa"), key=lambda x: x.stat().st_mtime, reverse=True)
+    dl = Path.home() / "Downloads"
+    if dl.is_dir():
+        candidates += sorted(dl.glob("Switchitup*.ipa"), key=lambda x: x.stat().st_mtime, reverse=True)
+    for c in candidates:
+        if c.is_file() and "-licence" not in c.name.lower():
+            return c
+    return next((c for c in candidates if c.is_file()), None)
+
+
+def inspect_p12_info(p12_path: str, p12_pass: str) -> dict:
+    """Inspect .p12 subject, Team ID (OU), and expiry date via openssl if available (never saves secrets)."""
+    info = {"cn": "", "team": "", "expiry": ""}
+    if not p12_path or not Path(p12_path).is_file():
+        return info
+    try:
+        cmd = ["openssl", "pkcs12", "-in", p12_path, "-clcerts", "-nokeys", "-passin", "stdin"]
+        p1 = subprocess.run(cmd, input=(p12_pass + "\n").encode("utf-8"), capture_output=True, timeout=10)
+        if p1.returncode != 0:
+            return info
+        p2 = subprocess.run(["openssl", "x509", "-noout", "-subject", "-enddate"], input=p1.stdout, capture_output=True, timeout=10)
+        txt = p2.stdout.decode("utf-8", "ignore")
+        for line in txt.splitlines():
+            if line.startswith("subject="):
+                for part in line.replace("subject=", "").split(","):
+                    part = part.strip()
+                    if part.startswith("CN="): info["cn"] = part[3:].strip()
+                    elif part.startswith("OU="): info["team"] = part[3:].strip()
+            elif line.startswith("notAfter="):
+                info["expiry"] = line.split("=", 1)[1].strip()
+    except Exception:
+        pass
+    return info
+
+
+def run_licence_build_job(payload: dict) -> str:
+    folders = payload.get("folders") or []
+    base_ipa_str = (payload.get("base_ipa") or "").strip()
+    p12_path = (payload.get("p12_path") or "").strip()
+    p12_pass = payload.get("p12_pass") or ""
+    save_licence_config(selected_folders=folders, base_ipa=base_ipa_str)
+
+    def work(append) -> bool:
+        base_ipa = find_default_base_ipa(base_ipa_str)
+        if not base_ipa:
+            append("No base Switchitup.ipa found in panel/output or Downloads. Build or select Switchitup.ipa first.")
+            return False
+        pkgs = [(PKG_DIR / f).resolve() for f in folders]
+        pkgs = [p for p in pkgs if (p / "code/game.dylib").is_file()]
+        if not pkgs:
+            append("No selected games contain code/game.dylib. Select at least one converted game.")
+            return False
+        out_ipa = OUT_DIR / "Switchitup-licence.ipa"
+        append(f"Base IPA: {base_ipa}")
+        append(f"Including ONLY small code/game.dylib from {len(pkgs)} selected game(s)...")
+        cmd = [sys.executable, str(REPO / "scripts/bundle_game_code_ipa.py"), "--ipa", str(base_ipa), "--out", str(out_ipa)] + [str(p) for p in pkgs]
+        rc = stream_proc(cmd, append)
+        if rc != 0:
+            append(f"Packing failed (exit code {rc}).")
+            return False
+        if p12_path:
+            if not Path(p12_path).is_file():
+                append(f"Optional .p12 not found: {p12_path}")
+                return False
+            cinfo = inspect_p12_info(p12_path, p12_pass)
+            if cinfo["cn"] or cinfo["expiry"]:
+                append(f"Certificate: {cinfo['cn']} (Team {cinfo['team'] or '?'}) · Expires: {cinfo['expiry'] or 'unknown'}")
+            rcodesign = shutil.which("rcodesign")
+            if not rcodesign and IS_WIN:
+                wsl_rc = "/home/alfie/.local/share/gamestopad/bin/rcodesign"
+                append("Signing IPA in-memory with WSL rcodesign (certificate/password are NOT stored)...")
+                w_ipa = win_to_wsl(str(out_ipa))
+                w_p12 = win_to_wsl(p12_path)
+                signed_ipa = OUT_DIR / "Switchitup-licence-signed.ipa"
+                w_out = win_to_wsl(str(signed_ipa))
+                scmd = ["wsl", "-d", "Ubuntu-24.04", "--", wsl_rc, "sign", "--p12-file", w_p12, "--p12-password", p12_pass, w_ipa, w_out]
+                if stream_proc(scmd, append) == 0 and signed_ipa.is_file():
+                    signed_ipa.replace(out_ipa)
+                    append("Signed Switchitup-licence.ipa with your certificate.")
+                else:
+                    append("Warning: optional rcodesign step failed; unsigned Switchitup-licence.ipa is still ready for FlekDeck auto-signing.")
+            elif rcodesign:
+                signed_ipa = OUT_DIR / "Switchitup-licence-signed.ipa"
+                scmd = [rcodesign, "sign", "--p12-file", p12_path, "--p12-password", p12_pass, str(out_ipa), str(signed_ipa)]
+                if stream_proc(scmd, append) == 0 and signed_ipa.is_file():
+                    signed_ipa.replace(out_ipa)
+                    append("Signed Switchitup-licence.ipa with your certificate.")
+        append(f"READY: {out_ipa} ({out_ipa.stat().st_size / 1048576:.1f} MB)")
+        append("Next step: click 'Push Licence IPA to iPad (for FlekDeck)' below, or transfer via Files/AirDrop.")
+        append("In FlekDeck: import Switchitup-licence.ipa while keeping your existing Switchitup data container (saves, RomFS, shaders & caches stay intact), then tap Force Sign if prompted.")
+        return True
+
+    return start_job("Licence Builder — Build Switchitup-licence.ipa", work)
+
+
+def run_licence_push_ipa_job(payload: dict) -> str:
+    udid = (payload.get("udid") or "").strip()
+    host_bundle = (payload.get("host_bundle") or "").strip()
+
+    def work(append) -> bool:
+        ipa = OUT_DIR / "Switchitup-licence.ipa"
+        if not ipa.is_file():
+            append("Switchitup-licence.ipa has not been built yet. Click 'Build Licence IPA' first.")
+            return False
+        target_bundle = host_bundle or "com.switchitup.app"
+        remote_path = "Documents/Inbox/Switchitup-licence.ipa" if ("flek" in target_bundle.lower() or "livecontainer" in target_bundle.lower()) else "Documents/Switchitup-licence.ipa"
+        append(f"Pushing {ipa.name} to {target_bundle}:{remote_path} (does NOT auto-install or replace anything)...")
+        py = find_pymobiledevice3_python()
+        if not py:
+            append("pymobiledevice3 not found. Run setup first.")
+            return False
+        cmd = [py, "-c", PUSH_SINGLE_FILE_PY, target_bundle, str(ipa), remote_path, udid]
+        rc = stream_proc(cmd, append)
+        if rc == 0:
+            append("Done! On your iPad:")
+            append("  1. Open FlekDeck (or Files > On My iPad > FlekDeck/Switchitup > Inbox).")
+            append("  2. Import Switchitup-licence.ipa and choose to KEEP your existing Switchitup data container.")
+            append("  3. Long-press Switchitup in FlekDeck and tap Force Sign — all selected games are signed together; RomFS, shaders, saves & caches are untouched!")
+            return True
+        append(f"Push failed (exit code {rc}).")
+        return False
+
+    return start_job("Licence Builder — Push IPA to iPad", work)
+
+
+def run_licence_refresh_code_job(payload: dict) -> str:
+    """Re-sign ONLY each selected game's small code/game.dylib with the user's renewed .p12 (in-memory, never stored)
+    and push ONLY that small code file to the connected iPad — preserving RomFS, shaders, external links, saves & caches."""
+    folders = payload.get("folders") or []
+    p12_path = (payload.get("p12_path") or "").strip()
+    p12_pass = payload.get("p12_pass") or ""
+    host_bundle = (payload.get("host_bundle") or "com.switchitup.app").strip()
+    remote_docs = (payload.get("remote_docs") or "Documents").strip().rstrip("/")
+    udid = (payload.get("udid") or "").strip()
+    save_licence_config(selected_folders=folders)
+
+    def work(append) -> bool:
+        if not p12_path or not Path(p12_path).is_file():
+            append("Refresh Licence (code-only) requires your renewed .p12 certificate path. For FlekDeck without a .p12, use 'Build Licence IPA' + 'Push Licence IPA to iPad' (reinstalling in FlekDeck preserves all game data, external links, saves & caches).")
+            return False
+        pkgs = [(PKG_DIR / f).resolve() for f in folders]
+        pkgs = [p for p in pkgs if (p / "code/game.dylib").is_file()]
+        if not pkgs:
+            append("No selected games contain code/game.dylib.")
+            return False
+        cinfo = inspect_p12_info(p12_path, p12_pass)
+        append(f"Renewed Certificate: {cinfo['cn'] or Path(p12_path).name} · Team: {cinfo['team'] or 'unknown'} · Expires: {cinfo['expiry'] or 'unknown'}")
+        append("Note: separately signed game code normally needs to match the signing Team ID of Switchitup itself.")
+        py = find_pymobiledevice3_python()
+        if not py:
+            append("pymobiledevice3 not found.")
+            return False
+        wsl_rc = "/home/alfie/.local/share/gamestopad/bin/rcodesign"
+        rcodesign = shutil.which("rcodesign")
+        with tempfile.TemporaryDirectory(prefix="sw_refresh_") as td:
+            td_path = Path(td)
+            for pkg in pkgs:
+                dylib = pkg / "code/game.dylib"
+                tid = pkg.name.replace(".swpkg", "").upper()
+                mfile = pkg / "manifest.json"
+                if mfile.is_file():
+                    try: tid = (json.loads(mfile.read_text(encoding="utf-8")).get("title_id") or tid).upper()
+                    except Exception: pass
+                signed_dylib = td_path / f"{tid}_game.dylib"
+                append(f"Re-signing {pkg.name} ({tid}) code/game.dylib ({dylib.stat().st_size / 1048576:.1f} MB)...")
+                if IS_WIN and not rcodesign:
+                    scmd = ["wsl", "-d", "Ubuntu-24.04", "--", wsl_rc, "sign", "--p12-file", win_to_wsl(p12_path), "--p12-password", p12_pass, win_to_wsl(str(dylib)), win_to_wsl(str(signed_dylib))]
+                else:
+                    scmd = [rcodesign or "rcodesign", "sign", "--p12-file", p12_path, "--p12-password", p12_pass, str(dylib), str(signed_dylib)]
+                if stream_proc(scmd, append) != 0 or not signed_dylib.is_file():
+                    append(f"Failed to sign {pkg.name}. Original files on iPad were NOT modified.")
+                    return False
+                remote_target = f"{remote_docs}/Games/{tid}/code/game.dylib"
+                append(f"Pushing ONLY code/game.dylib -> {host_bundle}:{remote_target} (RomFS, shaders, saves & caches untouched)...")
+                if stream_proc([py, "-c", PUSH_SINGLE_FILE_PY, host_bundle, str(signed_dylib), remote_target, udid], append) != 0:
+                    append(f"Failed to push refreshed code for {pkg.name}.")
+                    return False
+        append(f"Refreshed {len(pkgs)} game(s) successfully! No game data, external links, saves, or pipeline caches were touched.")
+        return True
+
+    return start_job("Licence Builder — Refresh Game Signatures (Code Only)", work)
+
+
 def run_build_ipa_job(payload: dict) -> str:
     def work(append) -> bool:
         out_ipa = OUT_DIR / "Switchitup.ipa"
@@ -892,7 +1141,48 @@ HTML = """<!doctype html>
     <div class="pkg-list" id="pkgList"><p class="sub">No converted packages yet.</p></div>
   </section>
   <section class="card">
-    <h2>3. Environment &amp; Switchitup.ipa Builder
+    <h2>3. Licence Builder &amp; Signature Refresh
+      <div class="actions">
+        <button class="secondary" onclick="selectAllLicence(true)">Select All</button>
+        <button class="secondary" onclick="selectAllLicence(false)">Select None</button>
+      </div>
+    </h2>
+    <p class="sub">Build a small Switchitup IPA containing ONLY the selected games' small code files (<code>Frameworks/swgame_&lt;TitleID&gt;.dylib</code>) so FlekDeck signs Switchitup and all selected games together — no <code>.p12</code> certificate needed, and your huge RomFS, shaders, external drive links, saves &amp; pipeline caches stay untouched. Your game selection is remembered for app updates and signature renewals.</p>
+    <div class="row">
+      <div>
+        <label>Base Switchitup.ipa (leave blank to auto-pick newest in output / Downloads)</label>
+        <div class="input-group">
+          <input id="licBaseIpa" placeholder="Auto-detected Switchitup.ipa"/>
+          <button class="secondary" onclick="browseFileInto('licBaseIpa')">Browse…</button>
+        </div>
+      </div>
+    </div>
+    <div id="licenceGameList" class="pkg-list" style="margin-bottom:12px;"><p class="sub">Loading converted games...</p></div>
+    <details style="margin-bottom:12px;">
+      <summary>Optional: Sign with your own .p12 certificate (never saved or uploaded)</summary>
+      <p class="sub" style="margin-top:8px;">Used only in memory for this build or code-only Refresh Licence job. Separately signed code normally needs to match Switchitup's signing Team ID.</p>
+      <div class="row">
+        <div>
+          <label>Personal Certificate (.p12)</label>
+          <div class="input-group">
+            <input id="licP12" placeholder="Optional path to .p12"/>
+            <button class="secondary" onclick="browseFileInto('licP12')">Browse…</button>
+          </div>
+        </div>
+        <div>
+          <label>Certificate Password (in memory only)</label>
+          <input id="licP12Pass" type="password" autocomplete="off" placeholder="Optional .p12 password"/>
+        </div>
+      </div>
+    </details>
+    <div class="actions">
+      <button onclick="buildLicenceIpa()">Build Licence IPA (Selected Games)</button>
+      <button onclick="pushLicenceIpa()">Push Licence IPA to iPad (for FlekDeck)</button>
+      <button class="secondary" onclick="refreshLicenceCode()">Refresh Licence (Re-sign &amp; Push Code Only)</button>
+    </div>
+  </section>
+  <section class="card">
+    <h2>4. Environment &amp; Switchitup.ipa Builder
       <div class="actions">
         <button class="secondary" onclick="refreshSetup()">Re-check</button>
         <button onclick="buildIpa()">Build Switchitup.ipa (WSL2)</button>
@@ -984,8 +1274,68 @@ async function refreshSetup() {
       (c.fix ? "<div style=\"margin-top:6px;color:var(--warn);font-size:12px;\">" + c.fix + "</div>" : "") + "</div>";
   }).join("");
 }
+let licenceConfig = { selected_folders: null, base_ipa: "" };
+async function browseFileInto(id) {
+  const d = await api("/api/browse?mode=file");
+  if (d.path) document.getElementById(id).value = d.path;
+}
+function selectedLicenceFolders() {
+  return Array.from(document.querySelectorAll(".lic-cb:checked")).map(function(cb) { return cb.value; });
+}
+function selectAllLicence(v) {
+  document.querySelectorAll(".lic-cb").forEach(function(cb) { cb.checked = v; });
+}
+function renderLicenceGames(list) {
+  const el = document.getElementById("licenceGameList");
+  const games = (list || []).filter(function(p) { return p.has_dylib; });
+  if (!games.length) { el.innerHTML = "<p class=\"sub\">No converted games with ARM64 code/game.dylib yet.</p>"; return; }
+  const saved = licenceConfig.selected_folders;
+  el.innerHTML = games.map(function(p) {
+    const checked = (!saved || saved.indexOf(p.folder) >= 0) ? " checked" : "";
+    return "<label style=\"display:flex;align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--border);border-radius:9px;background:var(--input-bg);cursor:pointer;\">" +
+      "<input type=\"checkbox\" class=\"lic-cb\" value=\"" + p.folder + "\" style=\"width:auto;\"" + checked + "/>" +
+      "<span><strong>" + p.name + "</strong> <span style=\"color:var(--muted);font-size:12px;\">(" + p.title_id + " · v" + p.version + ")</span></span></label>";
+  }).join("");
+}
+async function loadLicenceConfig() {
+  licenceConfig = await api("/api/licence/config");
+  if (licenceConfig.base_ipa) document.getElementById("licBaseIpa").value = licenceConfig.base_ipa;
+  else if (licenceConfig.detected_base_ipa) document.getElementById("licBaseIpa").placeholder = "Auto: " + licenceConfig.detected_base_ipa;
+}
+async function buildLicenceIpa() {
+  const r = await api("/api/licence/build", {
+    folders: selectedLicenceFolders(),
+    base_ipa: document.getElementById("licBaseIpa").value,
+    p12_path: document.getElementById("licP12").value,
+    p12_pass: document.getElementById("licP12Pass").value
+  });
+  if (r.job_id) watchJob(r.job_id); else alert(r.error || "Build failed");
+}
+async function pushLicenceIpa() {
+  const idx = document.getElementById("containerSelect").value;
+  const c = idx !== "" && containers[Number(idx)] ? containers[Number(idx)] : null;
+  const r = await api("/api/licence/push", {
+    host_bundle: c ? c.host_bundle : "com.switchitup.app",
+    udid: activeUdid
+  });
+  if (r.job_id) watchJob(r.job_id); else alert(r.error || "Push failed");
+}
+async function refreshLicenceCode() {
+  const idx = document.getElementById("containerSelect").value;
+  const c = idx !== "" && containers[Number(idx)] ? containers[Number(idx)] : null;
+  const r = await api("/api/licence/refresh", {
+    folders: selectedLicenceFolders(),
+    p12_path: document.getElementById("licP12").value,
+    p12_pass: document.getElementById("licP12Pass").value,
+    host_bundle: c ? c.host_bundle : "com.switchitup.app",
+    remote_docs: c ? c.remote_docs : "Documents",
+    udid: activeUdid
+  });
+  if (r.job_id) watchJob(r.job_id); else alert(r.error || "Refresh failed");
+}
 async function refreshPackages() {
   const list = await api("/api/packages");
+  renderLicenceGames(list);
   const el = document.getElementById("pkgList");
   if (!list.length) { el.innerHTML = "<p class=\"sub\">No converted packages yet. Convert a cached build or game above.</p>"; return; }
   el.innerHTML = list.map(function(p) {
@@ -1040,7 +1390,7 @@ async function delPkg(folder) {
 async function packCodeIpa(folders) { const r = await api("/api/pack_code_ipa", { folders: folders || [] }); if (r.job_id) watchJob(r.job_id); else alert(r.error || "Pack failed"); }
 async function buildIpa() { const r = await api("/api/build_ipa", {}); if (r.job_id) watchJob(r.job_id); }
 async function openFolder(which) { await api("/api/open", { which: which }); }
-refreshSetup(); refreshCached(); refreshDevices().then(refreshContainers); refreshPackages();
+refreshSetup(); refreshCached(); refreshDevices().then(refreshContainers); loadLicenceConfig().then(refreshPackages);
 setInterval(refreshDevices, 5000);
 </script></body></html>"""
 
@@ -1081,6 +1431,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json({"path": browse_path(qs.get("mode", ["file"])[0])})
         elif parsed.path == "/api/packages":
             self._json(list_packages())
+        elif parsed.path == "/api/licence/config":
+            cfg = load_licence_config()
+            det = find_default_base_ipa(cfg.get("base_ipa") or "")
+            cfg["detected_base_ipa"] = str(det) if det else ""
+            self._json(cfg)
         elif parsed.path == "/api/job":
             jid = qs.get("id", [""])[0]
             with JOBS_LOCK:
@@ -1105,6 +1460,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json({"job_id": run_copy_external_job(payload)})
             elif self.path == "/api/pack_code_ipa":
                 self._json({"job_id": run_pack_code_ipa_job(payload)})
+            elif self.path == "/api/licence/build":
+                self._json({"job_id": run_licence_build_job(payload)})
+            elif self.path == "/api/licence/push":
+                self._json({"job_id": run_licence_push_ipa_job(payload)})
+            elif self.path == "/api/licence/refresh":
+                self._json({"job_id": run_licence_refresh_code_job(payload)})
             elif self.path == "/api/build_ipa":
                 self._json({"job_id": run_build_ipa_job(payload)})
             elif self.path == "/api/delete":

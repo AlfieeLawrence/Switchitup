@@ -143,7 +143,21 @@ static BOOL der_read_tlv(const uint8_t *buf, size_t len, size_t *off, uint8_t *t
 }
 
 // Extracts raw DER serialNumber TLV, raw DER issuer TLV, and optional OU (10-char Team ID) from an X.509 cert DER.
-static BOOL x509_extract_fields(NSData *certDER, NSData **serialTLV, NSData **issuerTLV, NSString **teamOU) {
+static NSString *x509_format_time(uint8_t tag, const uint8_t *bytes, size_t len) {
+    NSString *raw = [[NSString alloc] initWithBytes:bytes length:len encoding:NSASCIIStringEncoding];
+    if (!raw) return nil;
+    if (tag == 0x17 && raw.length >= 6) {
+        NSInteger yy = [raw substringWithRange:NSMakeRange(0, 2)].integerValue;
+        NSInteger yyyy = (yy >= 50) ? (1900 + yy) : (2000 + yy);
+        return [NSString stringWithFormat:@"%04ld-%@-%@", (long)yyyy, [raw substringWithRange:NSMakeRange(2, 2)], [raw substringWithRange:NSMakeRange(4, 2)]];
+    }
+    if (tag == 0x18 && raw.length >= 8) {
+        return [NSString stringWithFormat:@"%@-%@-%@", [raw substringWithRange:NSMakeRange(0, 4)], [raw substringWithRange:NSMakeRange(4, 2)], [raw substringWithRange:NSMakeRange(6, 2)]];
+    }
+    return nil;
+}
+
+static BOOL x509_extract_fields(NSData *certDER, NSData **serialTLV, NSData **issuerTLV, NSString **teamOU, NSString **expiryOut) {
     const uint8_t *b = certDER.bytes; size_t n = certDER.length, off = 0;
     uint8_t tag = 0; size_t vo = 0, vl = 0;
     // Certificate SEQUENCE
@@ -171,8 +185,16 @@ static BOOL x509_extract_fields(NSData *certDER, NSData **serialTLV, NSData **is
     if (!der_read_tlv(b, t_end, &t_off, &tag, &vo, &vl) || tag != 0x30) return NO;
     if (issuerTLV) *issuerTLV = [NSData dataWithBytes:b + iss_start length:t_off - iss_start];
 
-    // validity SEQUENCE
+    // validity SEQUENCE { notBefore, notAfter }
     if (!der_read_tlv(b, t_end, &t_off, &tag, &vo, &vl) || tag != 0x30) return NO;
+    if (expiryOut) {
+        size_t v_off = vo, v_end = vo + vl;
+        uint8_t t1 = 0, t2 = 0; size_t o1 = 0, l1 = 0, o2 = 0, l2 = 0;
+        if (der_read_tlv(b, v_end, &v_off, &t1, &o1, &l1) && der_read_tlv(b, v_end, &v_off, &t2, &o2, &l2)) {
+            NSString *exp = x509_format_time(t2, b + o2, l2);
+            if (exp.length) *expiryOut = exp;
+        }
+    }
 
     // subject Name SEQUENCE -> look for OID 2.5.4.11 (OU = 55 04 0B)
     if (teamOU && der_read_tlv(b, t_end, &t_off, &tag, &vo, &vl) && tag == 0x30) {
@@ -226,6 +248,7 @@ static BOOL parse_p12(NSData *p12Data, NSString *password,
                       NSArray<NSData *> **certChainDEROut,
                       NSString **cnOut,
                       NSString **teamOut,
+                      NSString **expiryOut,
                       NSString **thumbOut,
                       NSString **errOut) {
     NSDictionary *opts = @{ (__bridge id)kSecImportExportPassphrase: password ?: @"" };
@@ -255,8 +278,9 @@ static BOOL parse_p12(NSData *p12Data, NSString *password,
     }
     NSData *leafDER = (__bridge_transfer NSData *)SecCertificateCopyData(leaf);
     NSString *cn = (__bridge_transfer NSString *)SecCertificateCopySubjectSummary(leaf);
-    NSString *ou = nil;
-    x509_extract_fields(leafDER, NULL, NULL, &ou);
+    NSString *ou = nil, *exp = nil;
+    x509_extract_fields(leafDER, NULL, NULL, &ou, &exp);
+    if (expiryOut) *expiryOut = exp ?: @"";
 
     NSMutableArray<NSData *> *chain = [NSMutableArray array];
     if (leafDER) [chain addObject:leafDER];
@@ -286,7 +310,8 @@ int sw_signer_import_p12(const char *p12_path, const char *password,
     NSString *pwd = password ? @(password) : @"";
     NSString *cn = nil, *team = nil, *thumb = nil, *err = nil;
     SecIdentityRef ident = NULL;
-    if (!parse_p12(data, pwd, &ident, NULL, &cn, &team, &thumb, &err)) {
+    NSString *expiry = nil;
+    if (!parse_p12(data, pwd, &ident, NULL, &cn, &team, &expiry, &thumb, &err)) {
         set_str(err_out, err_cap, err ?: @"Invalid .p12 certificate.");
         return 0;
     }
@@ -296,7 +321,10 @@ int sw_signer_import_p12(const char *p12_path, const char *password,
         return 0;
     }
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    NSString *summary = team.length ? [NSString stringWithFormat:@"%@ (Team %@)", cn, team] : cn;
+    NSMutableString *summaryM = [NSMutableString stringWithString:(cn ?: @"Certificate")];
+    if (team.length) [summaryM appendFormat:@" (Team %@)", team];
+    if (expiry.length) [summaryM appendFormat:@" • Expires %@", expiry];
+    NSString *summary = [summaryM copy];
     [ud setObject:summary forKey:kPrefSummary];
     if (team.length) [ud setObject:team forKey:kPrefTeamID];
     [ud setObject:thumb forKey:kPrefThumbprint];
@@ -331,6 +359,12 @@ int sw_signer_import_provision(const char *prov_path,
     NSArray *teams = plist[@"TeamIdentifier"];
     NSString *team = ([teams isKindOfClass:NSArray.class] && teams.count) ? [teams.firstObject description] : @"";
     NSString *name = [plist[@"Name"] description] ?: @"Provisioning Profile";
+    NSDate *expDate = [plist[@"ExpirationDate"] isKindOfClass:NSDate.class] ? plist[@"ExpirationDate"] : nil;
+    if (expDate) {
+        NSDateFormatter *df = [NSDateFormatter new];
+        df.dateFormat = @"yyyy-MM-dd";
+        name = [NSString stringWithFormat:@"%@ (Expires %@)", name, [df stringFromDate:expDate]];
+    }
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     if (team.length && ![ud stringForKey:kPrefTeamID].length) [ud setObject:team forKey:kPrefTeamID];
     [ud setObject:name forKey:kPrefProvName];
@@ -354,6 +388,69 @@ bool sw_signer_has_certificate(void) {
     return kc_get(kAcctP12Data).length > 0;
 }
 
+static NSString *read_app_signing_team_id(void) {
+    NSString *mp = [NSBundle.mainBundle pathForResource:@"embedded" ofType:@"mobileprovision"];
+    if (mp.length) {
+        NSData *d = [NSData dataWithContentsOfFile:mp];
+        if (d.length > 0) {
+            NSString *s = [[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding];
+            NSRange a = [s rangeOfString:@"<plist"];
+            NSRange b = [s rangeOfString:@"</plist>"];
+            if (a.location != NSNotFound && b.location != NSNotFound && b.location > a.location) {
+                NSData *xml = [[s substringWithRange:NSMakeRange(a.location, NSMaxRange(b) - a.location)] dataUsingEncoding:NSUTF8StringEncoding];
+                NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:xml options:0 format:NULL error:NULL];
+                NSArray *teams = [plist isKindOfClass:NSDictionary.class] ? plist[@"TeamIdentifier"] : nil;
+                if ([teams isKindOfClass:NSArray.class] && teams.count > 0 && [teams.firstObject isKindOfClass:NSString.class]) {
+                    return teams.firstObject;
+                }
+            }
+        }
+    }
+    NSString *exe = NSBundle.mainBundle.executablePath;
+    if (exe.length) {
+        NSData *ed = [NSData dataWithContentsOfFile:exe options:NSDataReadingMappedIfSafe error:NULL];
+        if (ed.length > sizeof(struct mach_header_64)) {
+            const uint8_t *b = ed.bytes;
+            const struct mach_header_64 *mh = (const struct mach_header_64 *)b;
+            if (mh->magic == MH_MAGIC_64) {
+                size_t off = sizeof(struct mach_header_64);
+                for (uint32_t i = 0; i < mh->ncmds && off + sizeof(struct load_command) <= ed.length; i++) {
+                    const struct load_command *lc = (const struct load_command *)(b + off);
+                    if (lc->cmd == LC_CODE_SIGNATURE && off + sizeof(struct linkedit_data_command) <= ed.length) {
+                        const struct linkedit_data_command *ld = (const struct linkedit_data_command *)(b + off);
+                        if ((size_t)ld->dataoff + ld->datasize <= ed.length && ld->datasize >= 12) {
+                            const uint8_t *sb = b + ld->dataoff;
+                            uint32_t magic = OSSwapBigToHostInt32(*(const uint32_t *)(sb));
+                            uint32_t count = OSSwapBigToHostInt32(*(const uint32_t *)(sb + 8));
+                            if (magic == 0xFADE0CC0 && count < 16) {
+                                for (uint32_t j = 0; j < count; j++) {
+                                    uint32_t type = OSSwapBigToHostInt32(*(const uint32_t *)(sb + 12 + j * 8));
+                                    uint32_t boff = OSSwapBigToHostInt32(*(const uint32_t *)(sb + 16 + j * 8));
+                                    if (type == 0 && boff + 52 <= ld->datasize) {
+                                        const uint8_t *cd = sb + boff;
+                                        uint32_t ver = OSSwapBigToHostInt32(*(const uint32_t *)(cd + 8));
+                                        if (ver >= 0x20200) {
+                                            uint32_t teamOff = OSSwapBigToHostInt32(*(const uint32_t *)(cd + 48));
+                                            if (teamOff > 0 && boff + teamOff < ld->datasize) {
+                                                NSString *tid = [NSString stringWithUTF8String:(const char *)(cd + teamOff)];
+                                                if (tid.length > 0) return tid;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if (lc->cmdsize < 8) break;
+                    off += lc->cmdsize;
+                }
+            }
+        }
+    }
+    return nil;
+}
+
 void sw_signer_cert_summary(char *out, size_t cap) {
     if (!out || cap == 0) return;
     if (!sw_signer_has_certificate()) { out[0] = 0; return; }
@@ -361,6 +458,19 @@ void sw_signer_cert_summary(char *out, size_t cap) {
     NSString *prov = [NSUserDefaults.standardUserDefaults stringForKey:kPrefProvName];
     if (prov.length) s = [NSString stringWithFormat:@"%@ • Profile: %@", s, prov];
     set_str(out, cap, s);
+}
+
+bool sw_signer_team_mismatch_warning(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = 0;
+    if (!sw_signer_has_certificate()) return false;
+    NSString *certTeam = [NSUserDefaults.standardUserDefaults stringForKey:kPrefTeamID] ?: @"";
+    NSString *appTeam = read_app_signing_team_id() ?: @"";
+    if (certTeam.length > 0 && appTeam.length > 0 && ![certTeam isEqualToString:appTeam]) {
+        set_str(out, cap, [NSString stringWithFormat:@"Team mismatch: your .p12 is Team %@, but Switchitup is signed by Team %@. Separately signed game code normally needs to match Switchitup's signing team.", certTeam, appTeam]);
+        return true;
+    }
+    return false;
 }
 
 static NSString *dylib_state_key(const char *title_id) {
@@ -467,7 +577,7 @@ static NSData *build_cms_signature(SecIdentityRef identity,
     }
     NSData *leafDER = certChainDER.firstObject;
     NSData *serialTLV = nil, *issuerTLV = nil;
-    if (!leafDER || !x509_extract_fields(leafDER, &serialTLV, &issuerTLV, NULL)) {
+    if (!leafDER || !x509_extract_fields(leafDER, &serialTLV, &issuerTLV, NULL, NULL)) {
         CFRelease(privKey);
         if (errOut) *errOut = @"Could not parse leaf certificate issuer/serial.";
         return nil;
@@ -572,7 +682,7 @@ int sw_signer_sign_dylib(const char *dylib_path, const char *title_id, char *err
     SecIdentityRef identity = NULL;
     NSArray<NSData *> *chain = nil;
     NSString *cn = nil, *team = nil, *thumb = nil, *err = nil;
-    if (!parse_p12(p12Data, pwd, &identity, &chain, &cn, &team, &thumb, &err)) {
+    if (!parse_p12(p12Data, pwd, &identity, &chain, &cn, &team, NULL, &thumb, &err)) {
         set_str(err_out, err_cap, err ?: @"Stored signing certificate could not be unlocked.");
         return 0;
     }
@@ -706,7 +816,7 @@ int sw_signer_sign_dylib(const char *dylib_path, const char *title_id, char *err
     // Recompute CodeDirectories + CMS over the patched Mach-O header (exact final bytes!)
     SecIdentityRef identity2 = NULL;
     NSArray<NSData *> *chain2 = nil;
-    if (!parse_p12(p12Data, pwd, &identity2, &chain2, NULL, NULL, NULL, &err)) {
+    if (!parse_p12(p12Data, pwd, &identity2, &chain2, NULL, NULL, NULL, NULL, &err)) {
         set_str(err_out, err_cap, err ?: @"Could not unlock signing certificate for final pass.");
         return 0;
     }
@@ -734,7 +844,7 @@ int sw_signer_sign_dylib(const char *dylib_path, const char *title_id, char *err
         linkedit->filesize = newFileSize;
         alignedVm = (newFileSize + 0x3FFFULL) & ~0x3FFFULL;
         if (alignedVm > linkedit->vmsize) linkedit->vmsize = alignedVm;
-        if (!parse_p12(p12Data, pwd, &identity2, &chain2, NULL, NULL, NULL, &err)) {
+        if (!parse_p12(p12Data, pwd, &identity2, &chain2, NULL, NULL, NULL, NULL, &err)) {
             set_str(err_out, err_cap, err ?: @"Certificate error.");
             return 0;
         }

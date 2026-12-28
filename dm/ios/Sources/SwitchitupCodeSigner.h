@@ -34,6 +34,10 @@ bool sw_signer_has_certificate(void);
 // Writes a short non-secret summary (CN + Team ID) of the stored certificate into out.
 void sw_signer_cert_summary(char *out, size_t cap);
 
+// If the stored certificate's Team ID differs from Switchitup's own bundle Team ID,
+// writes a warning message into out and returns true; otherwise returns false.
+bool sw_signer_team_mismatch_warning(char *out, size_t cap);
+
 // Returns true if dylib_path has already been signed by the current certificate and hasn't changed since.
 bool sw_signer_is_signed_for_current_cert(const char *dylib_path, const char *title_id);
 
