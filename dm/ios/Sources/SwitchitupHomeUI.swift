@@ -622,6 +622,7 @@ struct SwitchitupRootView: View {
         case moveGame
         case toggleExternalCache
         case openAmiibo
+        case prepareShaders
         case removeFromLibrary
         case closeSoftware
     }
@@ -641,6 +642,9 @@ struct SwitchitupRootView: View {
             list.append(.toggleExternalCache)
         }
         list.append(.openAmiibo)
+        if !pkg.isLegacyEmbedded {
+            list.append(.prepareShaders)
+        }
         if !pkg.isLegacyEmbedded {
             list.append(.removeFromLibrary)
         }
@@ -706,6 +710,20 @@ struct SwitchitupRootView: View {
             if let refreshed = library.games.first(where: { $0.id == pkg.id }) {
                 screen = .game(refreshed)
             }
+        case .prepareShaders:
+            SwitchShaderQueue.start(pkg)
+            library.statusBanner = SwitchShaderQueue.statusText()
+        case .prepareShaders:
+            Button { triggerGameDetailAction(action, pkg: pkg) } label: {
+                Label("Prepare Shaders in Background", systemImage: "square.stack.3d.up")
+                    .font(.system(.callout, design: .rounded).weight(.semibold))
+                    .foregroundStyle(SwitchTheme.ink)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(focused ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focused ? 3 : 1))
+            }
+            .buttonStyle(.plain)
         case .openAmiibo:
             screen = .amiibo
         case .removeFromLibrary:

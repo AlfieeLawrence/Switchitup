@@ -6,8 +6,12 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+void dm_show_game_sidebar(void);   // GameMenu.swift: open the in-game sidebar
+void dm_toggle_game_sidebar(void);  // GameMenu.swift: open it, or close it if it is already open
+int dm_game_sidebar_is_open(void);
 void *dm_game_menu(void);   // GameMenu.swift: a retained UIMenu, rebuilt each time it opens
-void front_screenshot_take(void);   // front_ios.m: clean async screenshot of the next presented frame → Photos (fallback: DM_ALBUM_DIR / Documents/album)
+void front_screenshot_take(void);
+void front_ios_metrics_refresh(void);   // front_ios.m: show or hide the optional RAM, CPU and thermal labels   // front_ios.m: clean async screenshot of the next presented frame → Photos (fallback: DM_ALBUM_DIR / Documents/album)
 void front_ios_quit(void);   // front_ios.m: clean in-game quit (delivers ExitRequest while the game holds the exit lock, flushes cloud saves, then shuts down)
 bool dm_pad_tap(void);   // DmGamepad.m: Tap mode (no controls, every touch to the game)
 bool dm_pad_tap_offered(void);   // Tap only in handheld mode

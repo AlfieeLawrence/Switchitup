@@ -13886,9 +13886,53 @@ static _Atomic int g_warm_bg;   // the prewarm runs beside the game (no prepare 
 static int warm_budget_exceeded(void);
 static _Atomic int g_prep_skip_to_bg;   // player chose "Play Now" on the first-launch preparation screen: start game immediately and finish cache gently in background
 static _Atomic int g_pre_bg_throttle;   // 1 while prebuild is running alongside gameplay: cap to 1 QOS_CLASS_BACKGROUND worker with pacing & memory-pressure guard
+// Play Now background bar: 0 = not chosen, 1 = shader lines still being installed, 2 = pipeline pairs, 3 = finished
+static _Atomic int g_playnow_phase;
+static _Atomic long g_playnow_shader_total, g_playnow_shader_done0;
+static _Atomic int g_playnow_pipe_total;
+static _Atomic int g_playnow_shader_bg;   // 1 while the background shader loop started by Play Now is still running
 void dm_pso_prepare_defer_to_bg(void) {
     atomic_store(&g_pre_bg_throttle, 1);
     atomic_store(&g_prep_skip_to_bg, 1);
+    if (atomic_load(&g_playnow_phase) == 0) {
+        atomic_store(&g_playnow_phase, 1);
+        atomic_store(&g_playnow_shader_bg, 1);   // held until the prepare step hands the rest to the background, or finishes it
+    }
+}
+int dm_pso_playnow_progress(long *done, long *total, int *phase) {
+    int ph = atomic_load(&g_playnow_phase);
+    if (ph <= 0 || ph >= 3) return 0;
+    if (ph == 1 && !atomic_load(&g_playnow_shader_bg)) {
+        if (atomic_load(&g_pre_running)) {
+            ph = 2;
+            atomic_store(&g_playnow_phase, 2);
+        } else {
+            atomic_store(&g_playnow_phase, 3);
+            return 0;
+        }
+    }
+    if (ph == 2 && !atomic_load(&g_pre_running)) {
+        atomic_store(&g_playnow_phase, 3);
+        return 0;
+    }
+    if (ph == 1) {
+        long d = atomic_load(&g_warm_done) - atomic_load(&g_playnow_shader_done0);
+        long t = atomic_load(&g_playnow_shader_total);
+        if (d < 0) d = 0;
+        if (t > 0 && d > t) d = t;
+        if (done) *done = d;
+        if (total) *total = t;
+        if (phase) *phase = 1;
+        return t > 0 ? 1 : 0;
+    }
+    long d = atomic_load(&g_pre_done);
+    long t = atomic_load(&g_playnow_pipe_total);
+    if (d < 0) d = 0;
+    if (t > 0 && d > t) d = t;
+    if (done) *done = d;
+    if (total) *total = t;
+    if (phase) *phase = 2;
+    return t > 0 ? 1 : (atomic_load(&g_pre_running) ? 1 : 0);
 }
 static _Atomic int g_warm_stop;   // the process is ending (mtl_warm_stop): the prewarm takes no more lines
 static _Atomic uint64_t g_warm_shaders, g_warm_rps, g_warm_mps, g_warm_cps, g_warm_skip_fz, g_warm_skip_stale;   // the prewarm's workers count into them
@@ -22662,11 +22706,12 @@ static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
             }
             // a pair put back whose functions are free now goes before a new one: the captures of a shader function many pairs share (Ocarina of Time: one vertex shader
             // in 996) follow one another all along the prebuild, not all at its end
-            if (pre_later_take(&l, 0)) { one(l.p); continue; }
+            if (pre_later_take(&l, 0)) { one(l.p); if (!atomic_load(&g_pre_bg_throttle)) sched_yield(); continue; }
             int i = atomic_fetch_add(&g_pre_next, 1);
             // the first worker to find no pair left hands the period over: it is written once the compiles still under way in it return, not after the slowest of all
             if (i >= n) { if (i == n) arch_flush(); break; }
             one(ord[(NSUInteger)i].intValue);
+            if (!atomic_load(&g_pre_bg_throttle)) sched_yield();
         }
         while (pre_later_take(&l, 1)) one(l.p);   // then the ones still put back, each once its functions are free: every worker stays until none is left
     });
@@ -23913,7 +23958,13 @@ static int prepare_on(void) {
 }
 static int prepare_workers(void) {
     const char *e = getenv("DM_PSO_PREPARE_THREADS"); int n = e ? atoi(e) : 0;
-    if (n <= 0) { size_t sz = sizeof n; if (sysctlbyname("hw.activecpu", &n, &sz, NULL, 0) || n < 2) n = 2; }
+    if (n <= 0) {
+        size_t sz = sizeof n;
+        if (sysctlbyname("hw.activecpu", &n, &sz, NULL, 0) || n < 2) n = 2;
+        // Leave one core for the game's audio and present threads. Using every core at user-initiated QoS
+        // while shaders prepare makes the sound and picture cut in and out. DM_PSO_PREPARE_THREADS sets the count explicitly.
+        else if (n > 2) n -= 1;
+    }
     return n;
 }
 // Compile-only prewarm task order (mirroring pre_order for pso_prebuild): hand out tasks by the total row count of their
@@ -23990,6 +24041,8 @@ static long warm_prog_done(const warm_prog_t *p) {
     return done;
 }
 static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+    atomic_store(&g_playnow_shader_total, prog->total);
+    atomic_store(&g_playnow_shader_done0, prog->done0);
     NSArray<WarmTask *> *ordered = atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed) ? warm_order(tasks) : tasks;
     long n = (long)ordered.count;
     warm_later_reset();
@@ -24000,10 +24053,11 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
         for (;;) {
             if (atomic_load(&g_warm_stop) || atomic_load(&g_prep_skip_to_bg) || warm_budget_exceeded()) break;
             WarmLater *wl = warm_later_take(0);
-            if (wl) { warm_run_later(wl); continue; }
+            if (wl) { warm_run_later(wl); sched_yield(); continue; }
             long i = atomic_fetch_add(&next, 1);
             if (i >= n) break;
             warm_task(ordered[(NSUInteger)i]);
+            sched_yield();   // let an audio or present thread of higher QoS run between shader tasks
         }
         for (WarmLater *wl; !atomic_load(&g_prep_skip_to_bg) && !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
     });
@@ -24030,6 +24084,8 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
     if (atomic_load(&g_prep_skip_to_bg)) {
         long rem_start = atomic_load(&next);
         if (rem_start < n) {
+            atomic_store(&g_playnow_phase, 1);
+            atomic_store(&g_playnow_shader_bg, 1);
             NSArray<WarmTask *> *rem = [ordered subarrayWithRange:NSMakeRange((NSUInteger)rem_start, (NSUInteger)(n - rem_start))];
             dispatch_queue_attr_t bgAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
             dispatch_queue_t bgQ = dispatch_queue_create("dm.nvn.pso-warm-bg", bgAttr);
@@ -24041,15 +24097,25 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
                     warm_task(t);
                     usleep(20000);
                 }
+                int started_pre = 0;
                 if (!atomic_load(&g_warm_stop)) {
                     arch_flush();
                     const char *pe = getenv("DM_PSO_PREBUILD");
                     if ((!pe || strcmp(pe, "0")) && hybrid_on() && !atomic_load(&g_pre_running)) {
                         atomic_store(&g_pre_bg_throttle, 1);
-                        pso_prebuild(1, 0, QOS_CLASS_BACKGROUND);
+                        int pn = pso_prebuild(1, 0, QOS_CLASS_BACKGROUND);
+                        if (pn > 0) {
+                            atomic_store(&g_playnow_pipe_total, pn);
+                            atomic_store(&g_playnow_phase, 2);
+                            started_pre = 1;
+                        }
                     }
                 }
+                atomic_store(&g_playnow_shader_bg, 0);
+                if (!started_pre && !atomic_load(&g_pre_running)) atomic_store(&g_playnow_phase, 3);
             } });
+        } else {
+            atomic_store(&g_playnow_shader_bg, 1);   // no shader tasks left: keep the bar until the later Play Now hand-off starts or skips the pipeline prebuild
         }
     } else if (prog->shown) {
         long done = warm_prog_done(prog);
@@ -24190,6 +24256,7 @@ static void prepare_prebuild(void) {
     arch_batch_begin();
     int n = pso_prebuild(prepare_workers(), 0, QOS_CLASS_USER_INITIATED);
     if (n <= 0) { arch_batch_end(); return; }
+    atomic_store(&g_playnow_pipe_total, n);
     uint64_t t0 = bp_now(); int shown = 0;
     // every pair handed out and none put back (pre_pair): a pair whose shader function was under way waits in g_pre_later, and counts as not yet built
     for (;;) {
@@ -24209,6 +24276,9 @@ static void prepare_prebuild(void) {
     }
     arch_batch_end();
     if (atomic_load(&g_prep_skip_to_bg)) {
+        atomic_store(&g_playnow_pipe_total, n);
+        atomic_store(&g_playnow_shader_bg, 0);
+        atomic_store(&g_playnow_phase, atomic_load(&g_pre_running) ? 2 : 3);
         MLOG("pipeline prepare: player chose Play Now at %d of %d pairs; continuing on 1 low-priority background worker", (int)g_pre_done, n);
     } else {
         int left = atomic_load(&g_pre_running) ? n - (int)g_pre_done : 0;   // a worker's last compile can still be under way
@@ -24970,9 +25040,16 @@ static void warm_start(void) {
             // Player chose Play Now during shader preparation: start gameplay immediately; background queue handles remaining shaders & prebuild.
             if (!atomic_load(&g_warm_bg)) {
                 const char *pe = getenv("DM_PSO_PREBUILD");
+                int pn = -1;
                 if ((!pe || strcmp(pe, "0")) && hybrid_on() && !atomic_load(&g_pre_running)) {
                     atomic_store(&g_pre_bg_throttle, 1);
-                    pso_prebuild(1, 0, QOS_CLASS_BACKGROUND);
+                    pn = pso_prebuild(1, 0, QOS_CLASS_BACKGROUND);
+                }
+                if (pn > 0) {
+                    atomic_store(&g_playnow_pipe_total, pn);
+                    atomic_store(&g_playnow_phase, 2);
+                } else if (!atomic_load(&g_pre_running)) {
+                    atomic_store(&g_playnow_phase, 3);
                 }
             }
             return;

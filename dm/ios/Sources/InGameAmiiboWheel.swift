@@ -155,10 +155,13 @@ private struct InGameAmiiboRadialView: View {
         }
         .onAppear {
             store.reload()
+            sw_overlay_input_push()
             pad.start()
         }
         .onDisappear {
             pad.stop()
+            sw_overlay_input_pop()
+            sw_gamepad_reattach_listeners()
         }
         .onReceive(pad.commands) { cmd in
             guard !visibleFiles.isEmpty else {

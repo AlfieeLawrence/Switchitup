@@ -45,6 +45,12 @@ void sw_pipeline_cache_dir_for_title(const char *title_id,
 // First-launch pipeline preparation: defer remaining preparation to low-priority background work and start gameplay now.
 void dm_pso_prepare_defer_to_bg(void);
 
+// Play Now background preparation progress, for the small in-game bar.
+// Returns 1 while shaders or pipelines chosen with Play Now are still being installed.
+// phase: 1 = shader / pipeline lines, 2 = pipeline pairs. done and total are that phase's counts.
+// Returns 0 when nothing is being installed in the background (including when it has finished).
+int dm_pso_playnow_progress(long *done, long *total, int *phase);
+
 // Returns 1 if a game session is currently active (running or suspended), writing its title_id to out.
 int sw_active_title_id(char *out, size_t cap);
 
@@ -95,7 +101,24 @@ void sw_pad_profile_reload(void);
 
 // In-game on-screen keyboard hooks (suppresses gameplay input while keyboard is open, reattaches listeners after).
 void sw_set_keyboard_active(int on);
+
+// While an in-game overlay is open, controller input does not reach the game.
+// Opening releases held buttons; closing ignores buttons that are still held until they are released.
+void sw_overlay_input_push(void);
+void sw_overlay_input_pop(void);
+int sw_overlay_input_depth(void);
+
+// Logical Switch buttons for menus, after positional mapping and the saved controller profile.
+// Bits use the same positions as the gamepad: A 0, B 1, X 2, Y 3, L 6, R 7, left 12, up 13, right 14, down 15.
+uint64_t sw_ui_pad_state(float *lx, float *ly);
 void sw_gamepad_reattach_listeners(void);
+
+// Prepare another installed game's shader libraries while a different game is running.
+// Does not use the running game's shader map, shader directory or pipeline archive.
+void sw_shader_queue_start(const char *title_id, const char *msl_dir, const char *progress_dir);
+void sw_shader_queue_cancel(void);
+// state: 0 idle, 1 running, 2 paused for memory, 3 done, 4 failed. Returns 1 while running or paused.
+int sw_shader_queue_progress(char *title_id, size_t cap, long *done, long *total, int *state);
 
 #ifdef __cplusplus
 }

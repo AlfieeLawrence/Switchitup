@@ -353,12 +353,13 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
             _menuMoved = YES;
         }
         [self loadCustomPrefs];
-        _menu.menu = CFBridgingRelease(dm_game_menu()); _menu.showsMenuAsPrimaryAction = YES;
+        _menu.showsMenuAsPrimaryAction = YES;   // kept for the menu-button tests; the sidebar is opened by the touch action below
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragMenu:)];
         pan.maximumNumberOfTouches = 1;
         [_menu addGestureRecognizer:pan];
         __weak DmGamepad *weakSelf = self;
         [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf showMenu]; }] forControlEvents:UIControlEventTouchDown];
+        [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; dm_show_game_sidebar(); }] forControlEvents:UIControlEventTouchUpInside];
         [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf reset]; kbd_reset(); }] forControlEvents:UIControlEventMenuActionTriggered];   // the menu opens: release every key and touch first
         [self addSubview:_menu];
         const char *menuMode = getenv("DM_MENU_BUTTON");
@@ -1187,7 +1188,35 @@ static void sw_apply_pad_profile(int profIdx, uint64_t *btns, float *lx, float *
     if (ry && prof.invertRY) *ry = -*ry;
 }
 
-void sw_set_keyboard_active(int on) { atomic_store(&g_sw_kbd_active, on ? 1 : 0); }
+static _Atomic int g_sw_overlay_depth = 0;
+static _Atomic int g_sw_release_latch = 0;
+
+void sw_set_keyboard_active(int on) {
+    int was = atomic_exchange(&g_sw_kbd_active, on ? 1 : 0);
+    if (on && !was) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; pads_release(); });
+    } else if (!on && was) {
+        atomic_store(&g_sw_release_latch, 1);
+    }
+}
+
+void sw_overlay_input_push(void) {
+    if (atomic_fetch_add(&g_sw_overlay_depth, 1) == 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; pads_release(); });
+    }
+}
+
+void sw_overlay_input_pop(void) {
+    int prev = atomic_fetch_sub(&g_sw_overlay_depth, 1);
+    if (prev <= 1) {
+        atomic_store(&g_sw_overlay_depth, 0);
+        atomic_store(&g_sw_release_latch, 1);
+    }
+}
+
+static int sw_overlay_blocks_game(void) {
+    return atomic_load(&g_sw_overlay_depth) > 0;
+}
 
 int sw_joycon_split_mode_get(void) { return atomic_load(&g_jc_split_mode); }
 void sw_joycon_split_mode_set(int split) {
@@ -1267,8 +1296,18 @@ static void sw_report_combined_split(GCController *c, GCExtendedGamepad *g) {
     dm_haptics_apple_controller(0, c);
 }
 
+static void pads_release(void);
+static int sw_overlay_blocks_game(void);
+static void sw_check_menu_chord(GCController *c);
+static int sw_latch_holds(void);
+
 static void read_pad(GCController *c) {
-    if (atomic_load(&g_sw_kbd_active)) return;
+    sw_check_menu_chord(c);
+    if (atomic_load(&g_sw_kbd_active) || sw_overlay_blocks_game()) {
+        pads_release();
+        return;
+    }
+    if (sw_latch_holds()) { pads_release(); return; }
     GCExtendedGamepad *g = c.extendedGamepad;
     if (!g) {
         GCControllerLiveInput *input = pad_live_input(c);
@@ -1334,12 +1373,14 @@ static BOOL pad_listen(GCController *c) {
         GCControllerButtonInput *share = c.physicalInputProfile.buttons[GCInputButtonShare];
         if (share && !share.pressedChangedHandler) share.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
             (void)b; (void)v;
-            if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) front_screenshot_take(); });
+            // Capture / Share opens the in-game sidebar while a game is running. Screenshot stays on the sidebar.
+            if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) dm_toggle_game_sidebar(); });
         };
         GCControllerButtonInput *home = c.physicalInputProfile.buttons[GCInputButtonHome];
         if (home && !home.pressedChangedHandler) home.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
             (void)b; (void)v;
-            if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) front_ios_return_to_menu(); });
+            // Xbox / Switch Home opens the in-game sidebar while a game is running, as far as iPadOS delivers the button.
+            if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) dm_toggle_game_sidebar(); });
         };
         if (g.valueChangedHandler) return NO;
         g.valueChangedHandler = ^(GCExtendedGamepad *profile, GCControllerElement *el) {
@@ -1602,7 +1643,7 @@ static int s2pad_blocked(void) { return g_s2_off || cp_blocks_input(g_cp.phase);
 static void s2pad_read(s2_pad *d) {
     if (g_s2_off) return;
     int cap = s2_capture_down();
-    if (cap && !g_s2_cap_held && !cp_blocks_input(g_cp.phase)) front_screenshot_take();
+    if (cap && !g_s2_cap_held && !cp_blocks_input(g_cp.phase)) dm_toggle_game_sidebar();
     g_s2_cap_held = cap;
     int p = s2pad_player(d);
     uint64_t m; int32_t st[4]; if (!s2_pad_input(&d->st, &m, st)) return;
@@ -1616,6 +1657,11 @@ static void s2pad_read(s2_pad *d) {
         [g_view padsChanged:nil];   // the touch gamepad hides
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
+    if (atomic_load(&g_sw_kbd_active) || sw_overlay_blocks_game() || sw_latch_holds()) {
+        if (p >= 0) { dm_pad_set_player(p, 0, 0, 0, 0, 0); }
+        else dm_pad_set(0, 0, 0, 0, 0);
+        return;
+    }
     if (m) merge_rumble_to_s2(1);
     if (g_merge) dm_pad_set(m, st[0], st[1], st[2], st[3]); else dm_pad_set_player(p, m, st[0], st[1], st[2], st[3]);
 }
@@ -1681,3 +1727,99 @@ void dm_gamepad_reset(void) {   // Release everything held (e.g. an in-app alert
     dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; pads_release(); });
     pthread_mutex_lock(&g_mu); kbd_clear_locked(); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
 }
+
+// ---- In-game sidebar input ----
+// Controller input while the sidebar or another overlay is open is read here for the overlay, and is not sent to the game.
+static int g_chord_held;
+
+static int sw_controller_held(GCController *c) {
+    GCExtendedGamepad *g = c.extendedGamepad;
+    if (g) {
+        if (g.buttonA.pressed || g.buttonB.pressed || g.buttonX.pressed || g.buttonY.pressed) return 1;
+        if (g.leftShoulder.pressed || g.rightShoulder.pressed || g.leftTrigger.pressed || g.rightTrigger.pressed) return 1;
+        if (g.buttonMenu.pressed || (g.buttonOptions && g.buttonOptions.pressed)) return 1;
+        if (g.dpad.up.pressed || g.dpad.down.pressed || g.dpad.left.pressed || g.dpad.right.pressed) return 1;
+        if (fabsf(g.leftThumbstick.xAxis.value) > 0.4f || fabsf(g.leftThumbstick.yAxis.value) > 0.4f) return 1;
+        if (fabsf(g.rightThumbstick.xAxis.value) > 0.4f || fabsf(g.rightThumbstick.yAxis.value) > 0.4f) return 1;
+        return 0;
+    }
+    GCControllerLiveInput *input = pad_live_input(c);
+    if (!input) return 0;
+    if (pad_live_buttons(input)) return 1;
+    id<GCDirectionPadElement> stick = pad_live_stick(input);
+    if (stick && (fabsf(stick.xAxis.value) > 0.4f || fabsf(stick.yAxis.value) > 0.4f)) return 1;
+    return 0;
+}
+
+static int sw_latch_holds(void) {
+    if (!atomic_load(&g_sw_release_latch)) return 0;
+    for (GCController *c in GCController.controllers) if (sw_controller_held(c)) return 1;
+    atomic_store(&g_sw_release_latch, 0);
+    return 0;
+}
+
+static void sw_check_menu_chord(GCController *c) {
+    (void)c;
+    int chord = 0;
+    for (GCController *p in GCController.controllers) {
+        GCExtendedGamepad *g = p.extendedGamepad;
+        if (!g) continue;
+        int bumpers = g.leftShoulder.pressed && g.rightShoulder.pressed;
+        int extra = g.buttonMenu.pressed || (g.buttonOptions && g.buttonOptions.pressed);
+        if (bumpers && extra) { chord = 1; break; }
+    }
+    if (chord && !g_chord_held) {
+        g_chord_held = 1;
+        dispatch_async(dispatch_get_main_queue(), ^{ dm_toggle_game_sidebar(); });
+    } else if (!chord) {
+        g_chord_held = 0;
+    }
+}
+
+// Logical Switch buttons for menus: bit positions match B_A.. after positional mapping and the saved profile.
+uint64_t sw_ui_pad_state(float *lx, float *ly) {
+    uint64_t out = 0;
+    float sx = 0, sy = 0;
+    if (!atomic_load(&g_sw_profiles_loaded)) sw_pad_profile_reload();
+    for (GCController *c in GCController.controllers) {
+        GCExtendedGamepad *g = c.extendedGamepad;
+        uint64_t m = 0;
+        float x = 0, y = 0;
+        if (g) {
+            m = dm_pad_face(g);
+            if (g.leftShoulder.pressed) m |= 1ull << B_L;
+            if (g.rightShoulder.pressed) m |= 1ull << B_R;
+            if (g.leftTrigger.pressed) m |= 1ull << B_ZL;
+            if (g.rightTrigger.pressed) m |= 1ull << B_ZR;
+            if (g.dpad.left.pressed || g.leftThumbstick.xAxis.value < -0.55f) m |= 1ull << B_LEFT;
+            if (g.dpad.right.pressed || g.leftThumbstick.xAxis.value > 0.55f) m |= 1ull << B_RIGHT;
+            if (g.dpad.up.pressed || g.leftThumbstick.yAxis.value > 0.55f) m |= 1ull << B_UP;
+            if (g.dpad.down.pressed || g.leftThumbstick.yAxis.value < -0.55f) m |= 1ull << B_DOWN;
+            x = g.leftThumbstick.xAxis.value;
+            y = g.leftThumbstick.yAxis.value;
+            sw_apply_pad_profile(sw_classify_profile(c), &m, &x, &y, NULL, NULL);
+        } else {
+            GCControllerLiveInput *input = pad_live_input(c);
+            if (!input) continue;
+            m = pad_live_buttons(input);
+            id<GCDirectionPadElement> stick = pad_live_stick(input);
+            if (stick) {
+                x = stick.xAxis.value; y = stick.yAxis.value;
+                if (x < -0.55f) m |= 1ull << B_LEFT;
+                if (x > 0.55f) m |= 1ull << B_RIGHT;
+                if (y > 0.55f) m |= 1ull << B_UP;
+                if (y < -0.55f) m |= 1ull << B_DOWN;
+            }
+            int isR = [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
+            sw_apply_pad_profile(isR ? 1 : 0, &m, &x, &y, NULL, NULL);
+        }
+        out |= m;
+        if (fabsf(x) > fabsf(sx)) sx = x;
+        if (fabsf(y) > fabsf(sy)) sy = y;
+    }
+    if (lx) *lx = sx;
+    if (ly) *ly = sy;
+    return out;
+}
+
+int sw_overlay_input_depth(void) { return atomic_load(&g_sw_overlay_depth); }
