@@ -2,6 +2,16 @@
 
 Short handoff notes for whoever picks this up next. Newest first.
 
+## 2026-12-28 — test18 built: perf pass + menu nav fixes
+
+- `Switchitup-test18.ipa` built clean in WSL2 (SHA-256 `0fe2fb4f2d55fa61cfb7c7eb59f49ab6b1bc187e42484bff8719310fbc47c1c5`), copied to `C:\Users\alfie\Downloads\`. Plain IPA.
+- Changes (all in `dm/ios/Sources/`):
+  - **Frame cap / RAM limit investigation**: the env plumbing is verified end-to-end — `applyToEnvironment` sets `DM_FPS_TARGET`/`DM_RAM_LIMIT_MB` before `sw_launch_game_package_ex`, `dm_fps_state_apply` (main.c) writes the frame-step page per launch, `guest_file_decide` reads the RAM limit inside `dm_main`, and the Metal working-set cap refreshes via `dm_setting_live`/lazy read. Closing software cold-relaunches the app, so per-process decisions are fresh per game. Most likely cause of "not working" was settings set under Global Defaults not propagating — fixed in test17 (`SwitchGamePrefs.load` global fallback). If it still fails, pull `log.txt` after launching with a cap: the host logs `frame step ... capped at N fps` and `[mem] RAM limiter active` when they apply.
+  - **Home screen sluggishness**: `resolveExternalURL` resolved the security-scoped bookmark (synchronous IPC) for every external game on every `library.reload()`; it now tries `lastKnownPath` first when only listing (`keepOpen: false`), keeping bookmark-first for launch so the security scope is retained.
+  - **Icon decode stall**: game tiles decoded icons via ImageIO synchronously in view layout, and `clearAll()` on disappear meant every return to Home re-decoded everything on the main thread. Added `SwitchIconCache.prewarm` (background queue) kicked off after `reload()`; tiles show fallback art then swap in via an `iconTick` state bump.
+  - **PadNavigator Joy-Con consistency**: split left Joy-Con D-pad now navigates menus (matching a normal D-pad; in game it is the face buttons per `jc1_sideways_buttons`), live-input face buttons map by label identity (same as `pad_live_buttons`), and the Options (−/+) button also opens the menu chord.
+- iPad test: verify frame cap/RAM limit now apply when set under Global Defaults; home screen should feel snappier; split Joy-Con menu nav with left D-pad.
+
 ## 2026-12-28 — test17 built: test16 feedback fixes
 
 - `Switchitup-test17.ipa` built clean in WSL2 (SHA-256 `5faedabf3ff17e3416e4c6e3b235f374f4b8b1cad1cdcd19ad2cad2e48467311`), copied to `C:\Users\alfie\Downloads\`. Plain IPA.

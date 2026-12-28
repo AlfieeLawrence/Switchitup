@@ -37,6 +37,17 @@ final class SwitchIconCache {
         return img
     }
 
+    /// Decodes icons on a background queue so game tiles never wait on ImageIO inside layout.
+    /// The cache is thread-safe; call `done` on the main queue when every icon is in (or failed).
+    func prewarm(_ urls: [URL?], maxPixelSize: CGFloat = 384, done: @escaping () -> Void) {
+        let list = urls.compactMap { $0 }
+        guard !list.isEmpty else { DispatchQueue.main.async { done() }; return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            for u in list { _ = self?.image(at: u, maxPixelSize: maxPixelSize) }
+            DispatchQueue.main.async { done() }
+        }
+    }
+
     func invalidate(url: URL?) {
         guard let url else { return }
         for sz in [128, 256, 384, 512] {
@@ -371,7 +382,16 @@ final class SwitchLibraryStore: ObservableObject {
             return (existing, false)
         }
 
-        // 2. Resolve persisted security-scoped bookmark
+        // 2. Fallback first when just listing (keepOpen false): check lastKnownPath directly (helpful if
+        // FlekDeck/LiveContainer re-signed). Checked before the bookmark because resolving a security-scoped
+        // bookmark is a synchronous IPC that made every library reload stall the main thread while external
+        // games were listed. Launch (keepOpen true) still resolves the bookmark first so the returned URL
+        // carries the security scope the kernel needs during gameplay.
+        if !keepOpen && !record.lastKnownPath.isEmpty && fm.fileExists(atPath: record.lastKnownPath) {
+            return (URL(fileURLWithPath: record.lastKnownPath, isDirectory: true), false)
+        }
+
+        // 3. Resolve persisted security-scoped bookmark
         if let data = Data(base64Encoded: record.bookmarkBase64), !data.isEmpty {
             var isStale = false
             if let resolved = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) {
@@ -395,7 +415,7 @@ final class SwitchLibraryStore: ObservableObject {
             }
         }
 
-        // 3. Fallback: check lastKnownPath directly (helpful if FlekDeck/LiveContainer re-signed)
+        // 4. Fallback for launch when the bookmark is missing or stale: check lastKnownPath directly.
         if !record.lastKnownPath.isEmpty && fm.fileExists(atPath: record.lastKnownPath) {
             return (URL(fileURLWithPath: record.lastKnownPath, isDirectory: true), false)
         }

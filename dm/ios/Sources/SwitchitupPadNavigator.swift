@@ -138,12 +138,10 @@ final class SwitchitupPadNavigator: ObservableObject {
 
             if isCombinedJC && isSplit {
                 // Split combined Joy-Con in menus:
-                // Player 1: Left Joy-Con (-) held horizontally (verified working)
+                // Player 1: Left Joy-Con (-) held horizontally (verified working); its D-pad navigates menus
+                // like a normal direction pad (in game it is the face buttons, per jc1_sideways_buttons)
                 g.leftThumbstick.valueChangedHandler = { [weak self] _, x, y in self?.emitDirection(-y, x, style: .joyConL) }
-                g.dpad.up.pressedChangedHandler    = { [weak self] _, _, down in if down { self?.emitMappedButton("A", style: .joyConL) } }
-                g.dpad.right.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emitMappedButton("B", style: .joyConL) } }
-                g.dpad.left.pressedChangedHandler  = { [weak self] _, _, down in if down { self?.emitMappedButton("X", style: .joyConL) } }
-                g.dpad.down.pressedChangedHandler  = { [weak self] _, _, down in if down { self?.emitMappedButton("Y", style: .joyConL) } }
+                g.dpad.valueChangedHandler = { [weak self] _, x, y in self?.emitDirection(-y, x, style: .joyConL) }
                 // Player 2: Right Joy-Con (+) held horizontally (90° CW: SL/SR on top, stick on left, ABXY on right)
                 g.rightThumbstick.valueChangedHandler = { [weak self] _, x, y in self?.emitDirection(y, -x, style: .joyConR) }
                 g.buttonX.pressedChangedHandler = { [weak self] _, _, down in if down { self?.emitMappedButton("A", style: .joyConR) } }
@@ -176,13 +174,16 @@ final class SwitchitupPadNavigator: ObservableObject {
                 if let dpad = (state.dpads[GCInputLeftThumbstick] ?? state.dpads[GCInputDirectionPad]) {
                     self.emitDirection(dpad.xAxis.value, dpad.yAxis.value, style: style)
                 }
-                if el === state.buttons[GCInputButtonX], state.buttons[GCInputButtonX]?.pressedInput.isPressed == true { self.emitMappedButton("A", style: style) }
-                if el === state.buttons[GCInputButtonA], state.buttons[GCInputButtonA]?.pressedInput.isPressed == true { self.emitMappedButton("B", style: style) }
-                if el === state.buttons[GCInputButtonY], state.buttons[GCInputButtonY]?.pressedInput.isPressed == true { self.emitMappedButton("X", style: style) }
-                if el === state.buttons[GCInputButtonB], state.buttons[GCInputButtonB]?.pressedInput.isPressed == true { self.emitMappedButton("Y", style: style) }
+                // iOS reports a Joy-Con's buttons by label, so map them straight through — the same
+                // identity the game sees (DmGamepad.m pad_live_buttons), not a sideways rotation.
+                if el === state.buttons[GCInputButtonA], state.buttons[GCInputButtonA]?.pressedInput.isPressed == true { self.emitMappedButton("A", style: style) }
+                if el === state.buttons[GCInputButtonB], state.buttons[GCInputButtonB]?.pressedInput.isPressed == true { self.emitMappedButton("B", style: style) }
+                if el === state.buttons[GCInputButtonX], state.buttons[GCInputButtonX]?.pressedInput.isPressed == true { self.emitMappedButton("X", style: style) }
+                if el === state.buttons[GCInputButtonY], state.buttons[GCInputButtonY]?.pressedInput.isPressed == true { self.emitMappedButton("Y", style: style) }
                 if el === state.buttons[GCInputLeftShoulder], state.buttons[GCInputLeftShoulder]?.pressedInput.isPressed == true { self.emitMappedButton("L", style: style) }
                 if el === state.buttons[GCInputRightShoulder], state.buttons[GCInputRightShoulder]?.pressedInput.isPressed == true { self.emitMappedButton("R", style: style) }
-                if el === state.buttons[GCInputButtonMenu], state.buttons[GCInputButtonMenu]?.pressedInput.isPressed == true { self.emit(.options) }
+                if el === state.buttons[GCInputButtonMenu] || el === state.buttons[GCInputButtonOptions],
+                   (state.buttons[GCInputButtonMenu]?.pressedInput.isPressed == true) || (state.buttons[GCInputButtonOptions]?.pressedInput.isPressed == true) { self.emit(.options) }
             }
         }
     }
