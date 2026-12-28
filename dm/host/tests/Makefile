@@ -86,6 +86,7 @@ run: $(B)/t_game_profile $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_mo
 	$(B)/t_motion_apple
 	$(B)/t_pad_apple
 	$(B)/t_account
+	$(B)/t_account_save_layout
 	TMPDIR="$(abspath $(B))" $(B)/t_album $(QUIET)
 	$(B)/t_home_quit
 	$(B)/t_home_quit_mac
@@ -429,6 +430,9 @@ $(B)/t_pad_apple: t_pad_apple.m ../pad_apple.h ../dm_input.h | $(B)
 run: $(B)/t_account
 $(B)/t_account: t_account.c ../hle_account.c ../hle_account_users.c ../account_users.h ../front.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_account.c ../hle_account_users.c ../hle_bigstack.c
+run: $(B)/t_account_save_layout
+$(B)/t_account_save_layout: t_account_save_layout.c ../hle_account_users.c ../account_users.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_account_save_layout.c ../hle_account_users.c
 run: account-saves
 .PHONY: account-saves
 account-saves: $(B)/t_account_save

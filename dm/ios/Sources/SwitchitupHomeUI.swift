@@ -157,7 +157,7 @@ struct SwitchitupRootView: View {
                             return
                         }
                         SwitchUserProfileStore.shared.activeUserSlot = primarySlot
-                        sw_prepare_save_env_for_title(pkg.titleID)
+                        guard prepareSaveEnvironment(for: pkg.titleID) else { return }
                         sw_set_selected_user(Int32(primarySlot + 1))
                         launchOrResume(pkg)
                     }
@@ -1298,8 +1298,17 @@ struct SwitchitupRootView: View {
                 return
             }
         }
-        sw_prepare_save_env_for_title(pkg.titleID)
+        guard prepareSaveEnvironment(for: pkg.titleID) else { return }
         userPickerPkg = pkg
+    }
+
+    private func prepareSaveEnvironment(for titleID: String) -> Bool {
+        var error = [CChar](repeating: 0, count: 1024)
+        guard sw_prepare_save_env_for_title(titleID, &error, error.count) != 0 else {
+            launchError = "Saves are unavailable: \(String(cString: error))"
+            return false
+        }
+        return true
     }
 
     private func importPendingP12(password: String) {

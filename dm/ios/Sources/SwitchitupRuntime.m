@@ -17,6 +17,7 @@
 #include "SwitchitupRuntime.h"
 #include "SwitchitupCodeSigner.h"
 #include "front.h"
+#include "account_users.h"
 #include "game_profile.h"
 #include "save_sync.h"
 
@@ -107,18 +108,9 @@ static NSString *resolve_romfs_for_package(NSString *dataDir, NSString *localDir
 }
 
 static NSString *resolve_saves_dir(NSString *docs, NSString *tid) {
-    NSFileManager *fm = NSFileManager.defaultManager;
     NSString *customRoot = [NSUserDefaults.standardUserDefaults stringForKey:@"sw.saves.root"];
     NSString *savesBase = customRoot.length ? customRoot : [docs stringByAppendingPathComponent:@"Saves"];
-    NSString *legacySave = [docs stringByAppendingPathComponent:@"save"];
-    NSString *saveDir = tid.length ? [savesBase stringByAppendingPathComponent:tid] : savesBase;
-    // Preserve existing legacy Ocarina of Time save in Documents/save/ without moving or deleting it
-    if (!customRoot.length && [fm fileExistsAtPath:legacySave]
-        && (!tid.length || [tid caseInsensitiveCompare:@"0400486024DEC000"] == NSOrderedSame)
-        && ![fm fileExistsAtPath:saveDir]) {
-        saveDir = legacySave;
-    }
-    return saveDir;
+    return [[savesBase stringByAppendingPathComponent:@"User 1"] stringByAppendingPathComponent:tid.uppercaseString];
 }
 
 static NSString *resolve_and_migrate_pipeline_cache_dir(NSString *docs,
@@ -278,11 +270,8 @@ int sw_launch_game_package_ex(const char *local_pkg_dir,
         set_err(err_out, err_cap, @"The selected saves folder is unavailable or read-only. Reconnect it or choose another folder in Settings.");
         return 0;
     }
-    NSString *gameSave = resolve_saves_dir(docs, tid);
-    NSError *saveError = nil;
-    if (![fm createDirectoryAtPath:gameSave withIntermediateDirectories:YES attributes:nil error:&saveError]) {
+    if (!sw_prepare_save_env_for_title(title_id, err_out, err_cap)) {
         pthread_mutex_unlock(&g_sw_mu);
-        set_err(err_out, err_cap, [NSString stringWithFormat:@"Could not open the saves folder: %@", saveError.localizedDescription]);
         return 0;
     }
 
@@ -348,8 +337,6 @@ int sw_launch_game_package_ex(const char *local_pkg_dir,
 
     // 4. Configure RomFS, saves, per-game pipeline cache, shaders, and PSO bundle paths
     setenv("DM_ROMFS", romfs.fileSystemRepresentation, 1);
-
-    setenv("DM_SAVE", gameSave.fileSystemRepresentation, 1);
 
     NSString *cacheDir = resolve_and_migrate_pipeline_cache_dir(docs, tid, is_external ? dataPkg : nil, is_external && cache_on_external);
     NSString *psoArch = [cacheDir stringByAppendingPathComponent:@"pso_archive"];
@@ -444,25 +431,43 @@ void sw_ensure_shared_users_env(void) {
     dm_account_users_reload();
 }
 
-void sw_prepare_save_env_for_title(const char *title_id) {
+extern int sw_migrate_saves_for_title(const char *root, const char *documents, const char *title,
+                                      int include_legacy, char *error, size_t error_cap);
+
+int sw_prepare_save_env_for_title(const char *title_id, char *err_out, size_t err_cap) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    if (!docs.length) return;
+    if (!docs.length || !title_id || !*title_id) {
+        set_err(err_out, err_cap, @"Cannot determine the saves folder or game ID.");
+        return 0;
+    }
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *tid = (title_id && *title_id) ? @(title_id) : @"";
     NSString *saveDir = resolve_saves_dir(docs, tid);
     NSString *custom = [NSUserDefaults.standardUserDefaults stringForKey:@"sw.saves.root"];
+    NSString *root = custom.length ? custom : [docs stringByAppendingPathComponent:@"Saves"];
     BOOL isDirectory = NO;
     if (custom.length && (![fm fileExistsAtPath:custom isDirectory:&isDirectory] || !isDirectory)) {
-        fprintf(stderr, "[RED] saves: selected folder unavailable: %s\n", custom.fileSystemRepresentation);
-        return;
+        set_err(err_out, err_cap, @"The selected saves folder is unavailable. Reconnect it or choose another folder.");
+        return 0;
     }
     NSError *error = nil;
-    if (![fm createDirectoryAtPath:saveDir withIntermediateDirectories:YES attributes:nil error:&error]) {
-        fprintf(stderr, "[RED] saves: cannot prepare folder: %s\n", error.localizedDescription.UTF8String);
-        return;
+    if (![fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:&error]) {
+        set_err(err_out, err_cap, [NSString stringWithFormat:@"Could not open the saves folder: %@", error.localizedDescription]);
+        return 0;
     }
-    setenv("DM_SAVE", saveDir.fileSystemRepresentation, 1);
+    if (!sw_migrate_saves_for_title(root.fileSystemRepresentation, docs.fileSystemRepresentation,
+                                    title_id, !custom.length, err_out, err_cap)) return 0;
+    if (![fm createDirectoryAtPath:saveDir withIntermediateDirectories:YES attributes:nil error:&error]) {
+        set_err(err_out, err_cap, [NSString stringWithFormat:@"Could not prepare the saves folder: %@", error.localizedDescription]);
+        return 0;
+    }
+    if (setenv("DM_SAVE", saveDir.fileSystemRepresentation, 1)) {
+        set_err(err_out, err_cap, @"Could not configure the game's saves folder.");
+        return 0;
+    }
+    dm_account_use_nested_saves(1);
     sw_ensure_shared_users_env();
+    return 1;
 }
 
 void sw_set_selected_user(int primary_user_1based) {

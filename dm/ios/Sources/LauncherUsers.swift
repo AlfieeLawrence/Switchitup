@@ -106,7 +106,7 @@ enum AccountUsers {
         return slot
     }
 
-    /// Committed save directory for `slot` derived from DM_SAVE (<DM_SAVE> for slot 0, <DM_SAVE>_userN for slots 1..7).
+    /// Committed save directory for `slot`, using the host's active save layout.
     static func saveDir(slot: Int) -> String? {
         guard let save = getenv("DM_SAVE") else { return nil }
         var buf = [CChar](repeating: 0, count: 1024)

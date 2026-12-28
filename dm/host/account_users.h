@@ -43,3 +43,5 @@ int dm_account_preselected_user(void);
 // Per-user committed save directory: slot 0 -> <save>, slot 1..7 -> <save>_user<slot+1> (trailing slashes stripped).
 // 0 on success, -1 on invalid arguments or buffer overflow.
 int dm_account_save_dir(char *out, size_t cap, const char *save, int user);
+// The iOS universal launcher can place <save> under "User 1" and enable matching sibling folders for other users.
+void dm_account_use_nested_saves(int enabled);

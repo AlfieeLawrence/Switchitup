@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -17,6 +18,9 @@ static unsigned g_users_mask;
 static char g_users_nick[DM_USERS][DM_NICK_MAX + 1];
 static int g_users_loaded;
 static char g_bad_user_logged[64];
+static _Atomic int g_nested_saves;
+
+void dm_account_use_nested_saves(int enabled) { atomic_store(&g_nested_saves, enabled != 0); }
 
 int dm_account_nick_valid(const char *nick) {
     if (!nick || !*nick) return 0;
@@ -344,6 +348,15 @@ int dm_account_save_dir(char *out, size_t cap, const char *save, int user) {
     if (!n || n >= cap) return -1;
     memcpy(out, save, n); out[n] = 0;
     if (user > 0) {
+        if (atomic_load(&g_nested_saves)) {
+            char *leaf = strrchr(out, '/');
+            if (!leaf || !leaf[1]) return -1;
+            char *parent = leaf;
+            while (parent > out && parent[-1] != '/') parent--;
+            if (leaf - parent != 6 || strncmp(parent, "User 1", 6)) return -1;
+            parent[5] = (char)('1' + user);
+            return 0;
+        }
         int len = snprintf(out + n, cap - n, "_user%d", user + 1);
         if (len < 0 || (size_t)len >= cap - n) return -1;
     }
