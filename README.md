@@ -10,6 +10,8 @@ One universal iPadOS Nintendo Switch & Switch 2 game runtime and launcher — in
 
 Prebuilt unsigned `Switchitup.ipa` releases (ad-hoc signed with `com.apple.developer.kernel.increased-memory-limit`) are published under **[GitHub Releases](https://github.com/AlfieeLawrence/Switchitup/releases)**.
 
+The **Build & Release Switchitup IPA** Actions workflow builds and verifies a plain IPA. Manual runs only upload a workflow artifact unless **Publish or update the release** is selected; pushing a `v*` tag also publishes a release.
+
 ---
 
 ## Download & Build Locally

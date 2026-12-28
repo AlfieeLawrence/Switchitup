@@ -11,6 +11,10 @@ on:
         description: "Mark as prerelease"
         type: boolean
         default: true
+      publish:
+        description: "Publish or update the release after the build"
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -40,12 +44,16 @@ jobs:
       - name: Determine release version and tag
         id: meta
         shell: bash
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
+          DISPATCH_PRERELEASE: ${{ inputs.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-            PRE="${{ github.event.inputs.prerelease }}"
+            TAG="$DISPATCH_TAG"
+            PRE="$DISPATCH_PRERELEASE"
           else
-            TAG="${{ github.ref_name }}"
+            TAG="$REF_NAME"
             PRE="false"
           fi
           VER="${TAG#v}"
@@ -64,9 +72,11 @@ jobs:
       - name: Verify IPA contents and entitlements
         run: |
           ls -lh dist/Switchitup.ipa
-          unzip -l dist/Switchitup.ipa
-          rm -rf /tmp/ipa-verify && unzip -q dist/Switchitup.ipa -d /tmp/ipa-verify
-          codesign -d --entitlements - --xml /tmp/ipa-verify/Payload/Switchitup.app/DmIOS
+          python3 dm/ios/tools/verify_plain_ipa.py dist/Switchitup.ipa
+          unzip -p dist/Switchitup.ipa Payload/Switchitup.app/DmIOS > "$RUNNER_TEMP/Switchitup-DmIOS"
+          codesign --verify --strict "$RUNNER_TEMP/Switchitup-DmIOS"
+          codesign -d --entitlements - --xml "$RUNNER_TEMP/Switchitup-DmIOS" > "$RUNNER_TEMP/Switchitup-entitlements.plist"
+          python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); p.get("com.apple.developer.kernel.increased-memory-limit") is True or sys.exit("Missing increased-memory-limit entitlement")' "$RUNNER_TEMP/Switchitup-entitlements.plist"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
@@ -75,12 +85,14 @@ jobs:
           path: dist/Switchitup.ipa
 
       - name: Publish GitHub Release
+        if: github.event_name == 'push' || inputs.publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           PRE_FLAG=""
-          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+          if [ "$PRERELEASE" = "true" ]; then
             PRE_FLAG="--prerelease"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
