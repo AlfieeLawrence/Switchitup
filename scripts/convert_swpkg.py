@@ -435,8 +435,10 @@ def package(build: Path, out: Path, info: dict, args, ver: str | None) -> int:
             if version:
                 break
         version = version or binfo.get("version") or "1.0.0"
+    # --build-dir lets pack_swpkg.py find <build>/profile/<TitleID>/ (shader_map.tsv and the other
+    # profile tables); --patched still selects this version's rewritten modules explicitly.
     cmd = [sys.executable, str(SCRIPTS / "pack_swpkg.py"), "--out", str(out), "--title-id", tid,
-           "--patched", str(patched), "--version", version]
+           "--build-dir", str(build), "--patched", str(patched), "--version", version]
     if name:
         cmd += ["--name", name]
     if extract:

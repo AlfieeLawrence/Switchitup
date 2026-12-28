@@ -96,6 +96,9 @@ static void apply_kv(dm_game_t *g, const char *k, const char *v, const char *v2)
     uint64_t u = 0;
     int iv = 0;
     if (!strcmp(k, "id")) g->id = prof_dup(v);
+    // game.tsv (copied into packages as game_profile.tsv) names the title "title_id", not "id".
+    // Only used while the id is still the built-in default, so an explicit "id" row always wins.
+    else if (!strcmp(k, "title_id") && v[0] && (!g->id || !strcmp(g->id, "0000000000002000"))) g->id = prof_dup(v);
     else if (!strcmp(k, "name")) g->name = prof_dup(v);
     else if (!strcmp(k, "program_id") && parse_u64(v, &u)) g->program_id = u;
     else if (!strcmp(k, "modules")) {

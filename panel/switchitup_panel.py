@@ -744,7 +744,7 @@ def run_pack_code_ipa_job(payload: dict) -> str:
 LICENCE_CFG_PATH = PANEL_DIR / "licence_builder_config.json"
 
 PUSH_SINGLE_FILE_PY = r'''
-import os, sys, asyncio
+import asyncio, inspect, os, sys
 from pathlib import Path
 from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.services.house_arrest import HouseArrestService
@@ -752,30 +752,37 @@ from pymobiledevice3.services.house_arrest import HouseArrestService
 bundle_id, local_file, remote_path = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
 udid = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else None
 
+async def maybe(x):
+    return await x if inspect.isawaitable(x) else x
+
 async def main():
-    ld = await create_using_usbmux(serial=udid) if udid else await create_using_usbmux()
-    ha = HouseArrestService(ld, bundle_id=bundle_id, documents_only=True)
+    ld = await maybe(create_using_usbmux(serial=udid)) if udid else await maybe(create_using_usbmux())
+    # Same as PUSH_HELPER_PY: the constructor alone does not vend the container.
+    ha = await maybe(HouseArrestService.create(lockdown=ld, bundle_id=bundle_id, documents_only=True))
+    if hasattr(ha, "connect"):
+        await maybe(ha.connect())
     parent = os.path.dirname(remote_path)
     if parent:
-        try: ha.makedirs(parent)
+        try: await maybe(ha.makedirs(parent))
         except Exception: pass
     total = local_file.stat().st_size
     chunk = 4 * 1024 * 1024
     print(f"Streaming {local_file.name} ({total/1048576:.1f} MB) -> {bundle_id}:{remote_path}", flush=True)
-    h = ha.fopen(remote_path, "wb")
+    # pymobiledevice3's AFC fopen accepts "w" (write-only), not "wb".
+    h = await maybe(ha.fopen(remote_path, "w"))
     sent = 0
     try:
         with local_file.open("rb") as f:
             while True:
                 buf = f.read(chunk)
                 if not buf: break
-                ha.fwrite(h, buf)
+                await maybe(ha.fwrite(h, buf))
                 sent += len(buf)
                 pct = int((sent * 100) / max(1, total))
                 print(f"  {pct}% ({sent/1048576:.1f} / {total/1048576:.1f} MB)", flush=True)
     finally:
-        ha.fclose(h)
-    st = ha.stat(remote_path)
+        await maybe(ha.fclose(h))
+    st = await maybe(ha.stat(remote_path))
     if int(st.get("st_size", -1)) != total:
         raise RuntimeError(f"Size mismatch: expected {total}, got {st.get('st_size')}")
     print(f"VERIFIED: {remote_path} ({total:,} bytes)", flush=True)
@@ -912,7 +919,8 @@ def run_licence_push_ipa_job(payload: dict) -> str:
             append("Switchitup-licence.ipa has not been built yet. Click 'Build Licence IPA' first.")
             return False
         target_bundle = host_bundle or "com.switchitup.app"
-        remote_path = "Documents/Inbox/Switchitup-licence.ipa" if ("flek" in target_bundle.lower() or "livecontainer" in target_bundle.lower()) else "Documents/Switchitup-licence.ipa"
+        # FlekDeck's Documents/Inbox refuses writes over house arrest, so put the IPA in its Documents folder.
+        remote_path = "Documents/Switchitup-licence.ipa"
         append(f"Pushing {ipa.name} to {target_bundle}:{remote_path} (does NOT auto-install or replace anything)...")
         py = find_pymobiledevice3_python()
         if not py:
@@ -922,7 +930,7 @@ def run_licence_push_ipa_job(payload: dict) -> str:
         rc = stream_proc(cmd, append)
         if rc == 0:
             append("Done! On your iPad:")
-            append("  1. Open FlekDeck (or Files > On My iPad > FlekDeck/Switchitup > Inbox).")
+            append("  1. Open Files > On My iPad > FlekDeck (or Switchitup) and find Switchitup-licence.ipa in that folder, then import it in FlekDeck.")
             append("  2. Import Switchitup-licence.ipa and choose to KEEP your existing Switchitup data container.")
             append("  3. Long-press Switchitup in FlekDeck and tap Force Sign — all selected games are signed together; RomFS, shaders, saves & caches are untouched!")
             return True

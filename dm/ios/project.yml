@@ -99,3 +99,11 @@ targets:
 schemes:
   ${DM_SCHEME_NAME}:
     build:
+      targets:
+        DmIOS: all
+    run:
+      config: Release
+    profile:
+      config: Release
+    archive:
+      config: Release

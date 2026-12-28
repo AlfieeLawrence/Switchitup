@@ -289,6 +289,34 @@ def build_game_dylib(patched_dir: Path, modules: list[str], out_dylib: Path, tit
         print(f"Signed {out_dylib.name} (ad-hoc code signature present).")
 
 
+PROFILE_TABLES = ("shader_map.tsv", "c1_full.tsv", "cb_extent.tsv", "shader_pairs.tsv", "pso_pairs.tsv")
+
+
+def find_profile_dir(title_id: str, patched_dir: Path | None, build_dir: Path | None = None) -> Path | None:
+    """Locate <build>/profile/<TitleID>/ when the caller passed only --patched (advanced panel mode,
+    scripts/convert_swpkg.py). The patched modules live in <build>/patched_v*/ or <build>/patched/,
+    so the build folder is the patched folder's parent; also accept the profile folder itself or a
+    profile/ folder given directly."""
+    tid = (title_id or "").upper()
+    roots: list[Path] = []
+    if build_dir:
+        roots.append(build_dir)
+    if patched_dir:
+        roots += [patched_dir, patched_dir.parent, patched_dir.parent.parent]
+    for root in roots:
+        cands = [root / "profile" / tid, root / tid, root]
+        if (root / "profile").is_dir():
+            cands += [c for c in sorted((root / "profile").iterdir()) if c.is_dir() and c.name.upper() == tid]
+        for c in cands:
+            if not c.is_dir():
+                continue
+            if c.name.upper() == tid and ((c / "game.tsv").is_file() or any((c / t).is_file() for t in PROFILE_TABLES)):
+                return c.resolve()
+            if c == root and (c / "shader_map.tsv").is_file() and (c / "game.tsv").is_file():
+                return c.resolve()
+    return None
+
+
 def copy_dm_tables(patched_dir: Path, extract_dir: Path | None, profile_dir: Path | None,
                    game_dir: Path, dst_dm: Path) -> None:
     dst_dm.mkdir(parents=True, exist_ok=True)
@@ -358,6 +386,12 @@ def package_game(args: argparse.Namespace) -> Path:
 
     extract_dir = Path(args.extract or auto["extract"]).resolve() if (args.extract or auto.get("extract")) else None
     profile_dir = Path(auto["profile_dir"]).resolve() if auto.get("profile_dir") else None
+    if profile_dir is None:
+        # Called with --patched only (no --build-dir): still pick up <build>/profile/<TitleID>/,
+        # which holds shader_map.tsv, c1_full.tsv, cb_extent.tsv, shader_pairs.tsv and pso_pairs.tsv.
+        profile_dir = find_profile_dir(title_id, patched_dir)
+        if profile_dir:
+            print(f"Using profile tables from {profile_dir}")
     msl_dir = None if args.no_msl else (Path(args.msl or auto["msl"]).resolve() if (args.msl or auto.get("msl")) else None)
     pso_dir = Path(args.pso).resolve() if args.pso else None
     romfs_src = None if args.no_romfs else (Path(args.romfs or auto["romfs"]).resolve() if (args.romfs or auto.get("romfs")) else None)
@@ -427,6 +461,22 @@ def package_game(args: argparse.Namespace) -> Path:
             "has_romfs": bool(romfs_src and romfs_src.exists()),
         }
         (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    # A full game package without dm/shader_map.tsv crashes at launch ("cannot read the shader map"),
+    # so refuse to produce one. An update (.swupd) is merged into an installed game and may
+    # legitimately carry only changed files, so there it is only a warning.
+    dm_out = out_dir / "dm"
+    if not (dm_out / "shader_map.tsv").is_file():
+        where = f"profile folder {profile_dir}" if profile_dir else "no profile/<TitleID>/ folder was found next to the patched modules"
+        if is_update:
+            print(f"Warning: update package {out_dir.name} has no dm/shader_map.tsv ({where}); "
+                  "the installed game keeps its existing shader map.")
+        else:
+            raise SystemExit(f"Error: full game package {out_dir} is missing dm/shader_map.tsv ({where}). "
+                             f"Expected it in <build>/profile/{title_id}/. Refusing to write a package that would crash at launch.")
+    missing = [t for t in PROFILE_TABLES if not (dm_out / t).is_file()]
+    if missing:
+        print(f"Note: optional profile tables not present in {out_dir.name}/dm: {', '.join(missing)}")
 
     print(f"Switchitup package ready: {out_dir}")
     return out_dir
