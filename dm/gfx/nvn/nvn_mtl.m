@@ -13886,6 +13886,8 @@ static _Atomic int g_warm_bg;   // the prewarm runs beside the game (no prepare 
 static int warm_budget_exceeded(void);
 static _Atomic int g_prep_skip_to_bg;   // player chose "Play Now" on the first-launch preparation screen: start game immediately and finish cache gently in background
 static _Atomic int g_pre_bg_throttle;   // 1 while prebuild is running alongside gameplay: cap to 1 QOS_CLASS_BACKGROUND worker with pacing & memory-pressure guard
+static _Atomic int g_pre_running, g_pre_done;
+static _Atomic long g_warm_done;
 // Play Now background bar: 0 = not chosen, 1 = shader lines still being installed, 2 = pipeline pairs, 3 = finished
 static _Atomic int g_playnow_phase;
 static _Atomic long g_playnow_shader_total, g_playnow_shader_done0;

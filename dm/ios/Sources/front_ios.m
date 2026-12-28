@@ -89,6 +89,7 @@ static void tv_attach(void);
 @interface DmRootView : UIView
 @end
 @implementation DmRootView
+static UILabel *g_metrics;
 + (BOOL)requiresConstraintBasedLayout { return YES; }
 - (void)updateConstraints {
 #if __has_include(<UIKit/UIHingeInteraction.h>)

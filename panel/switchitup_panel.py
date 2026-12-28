@@ -451,25 +451,23 @@ def wsl_linux_repo(append=None) -> str:
     dest = home.rstrip("/") + "/switchitup-panel-repo"
     script = r"""
 set -e
-src="$SW_PANEL_SRC"
-dest="$SW_PANEL_DEST"
-if [ ! -d "$dest/.git" ]; then
-  rm -rf "$dest"
-  git clone --no-hardlinks "$src" "$dest"
+if [ ! -d "$SW_PANEL_DEST/.git" ]; then
+  rm -rf "$SW_PANEL_DEST"
+  git clone --no-hardlinks "$SW_PANEL_SRC" "$SW_PANEL_DEST"
 fi
-git -C "$dest" -c core.symlinks=true fetch --update-head-ok "$src" HEAD
-git -C "$dest" -c core.symlinks=true checkout --detach --force FETCH_HEAD
-git -C "$dest" -c core.symlinks=true reset --hard FETCH_HEAD
-if [ ! -L "$dest/dm/tools/linux_host/bin/xcrun" ]; then
-  git -C "$dest" config core.symlinks true
-  rm -f "$dest/dm/tools/linux_host/bin/"*
-  git -C "$dest" checkout -- dm/tools/linux_host/bin
+git -C "$SW_PANEL_DEST" -c core.symlinks=true fetch --update-head-ok "$SW_PANEL_SRC" HEAD
+git -C "$SW_PANEL_DEST" -c core.symlinks=true checkout --detach --force FETCH_HEAD
+git -C "$SW_PANEL_DEST" -c core.symlinks=true reset --hard FETCH_HEAD
+if [ ! -L "$SW_PANEL_DEST/dm/tools/linux_host/bin/xcrun" ]; then
+  git -C "$SW_PANEL_DEST" config core.symlinks true
+  rm -f "$SW_PANEL_DEST/dm/tools/linux_host/bin/"*
+  git -C "$SW_PANEL_DEST" checkout -- dm/tools/linux_host/bin
 fi
-if [ ! -L "$dest/dm/tools/linux_host/bin/xcrun" ]; then
-  echo "toolchain links are still not symlinks in $dest" >&2
+if [ ! -L "$SW_PANEL_DEST/dm/tools/linux_host/bin/xcrun" ]; then
+  echo "toolchain links are still not symlinks in $SW_PANEL_DEST" >&2
   exit 1
 fi
-printf '%s\n' "$dest"
+printf '%s\n' "$SW_PANEL_DEST"
 """
     env = os.environ.copy()
     env["WSLENV"] = (env.get("WSLENV", "") + ":SW_PANEL_SRC:SW_PANEL_DEST").strip(":")
@@ -682,12 +680,21 @@ asyncio.run(main())
 
 def run_push_job(payload: dict) -> str:
     folder = payload.get("folder", "")
+    chosen = (payload.get("path") or "").strip().strip('"')
     host_bundle = (payload.get("host_bundle") or "com.switchitup.app").strip()
     remote_docs = (payload.get("remote_docs") or "Documents").strip().rstrip("/")
     udid = (payload.get("udid") or "").strip()
-    src = (PKG_DIR / folder).resolve()
-    if not src.is_dir() or src.parent != PKG_DIR.resolve():
-        raise ValueError("Package folder not found.")
+    if chosen:
+        src = Path(chosen).expanduser()
+        if src.is_file():
+            src = src.parent
+        src = src.resolve()
+        if not src.is_dir() or not ((src / "manifest.json").is_file() or (src / "update_manifest.json").is_file() or src.suffix in (".swpkg", ".swupd")):
+            raise ValueError("That selection is not a converted .swpkg or .swupd package.")
+    else:
+        src = (PKG_DIR / folder).resolve()
+        if not src.is_dir() or src.parent != PKG_DIR.resolve():
+            raise ValueError("Package folder not found.")
 
     mfile = src / ("update_manifest.json" if src.suffix == ".swupd" else "manifest.json")
     title_id = src.stem[:16].upper()
@@ -1154,6 +1161,7 @@ HTML = """<!doctype html>
       <button onclick="convertGame()">Convert</button>
       <button class="secondary" onclick="openFolder('pkg')">Open output folder</button>
     </div>
+    <p id="outputLocation" class="sub" style="margin-top:10px;">Converted games are saved in the output folder.</p>
     <div id="convertProgress" style="display:none;margin-top:14px;">
       <p id="convertStatus" class="sub">Starting…</p>
       <pre class="log" id="convertLog"></pre>
@@ -1206,6 +1214,13 @@ HTML = """<!doctype html>
         </div>
       </div>
     </div>
+    <p class="sub">Or choose a converted game package from anywhere on this PC and push it to the iPad.</p>
+    <div class="actions">
+      <button class="secondary" onclick="choosePushPackage('file')">Choose package file</button>
+      <button class="secondary" onclick="choosePushPackage('folder')">Choose package folder</button>
+      <button onclick="pushChosenPackage()">Push chosen package to iPad</button>
+    </div>
+    <p id="chosenPush" class="sub" style="margin-top:10px;">No package chosen.</p>
     <div class="pkg-list" id="pkgList"><p class="sub">No converted packages yet.</p></div>
   </section>
   <section class="card">
@@ -1477,6 +1492,33 @@ async function delPkg(folder) {
 async function packCodeIpa(folders) { const r = await api("/api/pack_code_ipa", { folders: folders || [] }); if (r.job_id) watchJob(r.job_id); else alert(r.error || "Pack failed"); }
 async function buildIpa() { const r = await api("/api/build_ipa", {}); if (r.job_id) watchJob(r.job_id); }
 async function openFolder(which) { await api("/api/open", { which: which }); }
+
+let chosenPushPath = "";
+async function choosePushPackage(mode) {
+  const d = await api("/api/browse?mode=" + mode);
+  if (!d.path) return;
+  chosenPushPath = d.path;
+  document.getElementById("chosenPush").textContent = "Chosen package: " + d.path;
+}
+async function pushChosenPackage() {
+  if (!chosenPushPath) { alert("Choose a package file or folder first."); return; }
+  const idx = document.getElementById("containerSelect").value;
+  const c = idx !== "" && containers[Number(idx)] ? containers[Number(idx)] : null;
+  const r = await api("/api/push", {
+    path: chosenPushPath,
+    folder: "",
+    host_bundle: c ? c.host_bundle : "com.switchitup.app",
+    remote_docs: c ? c.remote_docs : "Documents",
+    udid: activeUdid
+  });
+  if (r.job_id) watchJob(r.job_id); else alert(r.error || "Push failed");
+}
+async function showOutputLocation() {
+  const d = await api("/api/output");
+  if (d.path) document.getElementById("outputLocation").textContent = "Converted games are saved in: " + d.path;
+}
+
+showOutputLocation();
 refreshSetup(); refreshCached(); refreshDevices().then(refreshContainers); loadLicenceConfig().then(refreshPackages);
 setInterval(refreshDevices, 5000);
 </script></body></html>"""
@@ -1518,6 +1560,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json({"path": browse_path(qs.get("mode", ["file"])[0])})
         elif parsed.path == "/api/packages":
             self._json(list_packages())
+        elif parsed.path == "/api/output":
+            self._json({"path": str(PKG_DIR)})
         elif parsed.path == "/api/licence/config":
             cfg = load_licence_config()
             det = find_default_base_ipa(cfg.get("base_ipa") or "")
