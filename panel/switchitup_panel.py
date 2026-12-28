@@ -109,6 +109,14 @@ def win_to_wsl(p: str) -> str:
     return p.replace("\\", "/")
 
 
+
+def run_cmd_env(cmd: list[str], timeout: int = 15, env=None) -> tuple[int, str, str]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except Exception as e:
+        return -1, "", str(e)
+
 def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[int, str, str]:
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -443,8 +451,8 @@ def wsl_linux_repo(append=None) -> str:
     dest = home.rstrip("/") + "/switchitup-panel-repo"
     script = r"""
 set -e
-src="$1"
-dest="$2"
+src="$SW_PANEL_SRC"
+dest="$SW_PANEL_DEST"
 if [ ! -d "$dest/.git" ]; then
   rm -rf "$dest"
   git clone --no-hardlinks "$src" "$dest"
@@ -463,7 +471,11 @@ if [ ! -L "$dest/dm/tools/linux_host/bin/xcrun" ]; then
 fi
 printf '%s\n' "$dest"
 """
-    rc, out, err = run_cmd(["wsl", "-d", WSL_DISTRO, "--", "bash", "-c", script, "sync", src, dest], timeout=180)
+    env = os.environ.copy()
+    env["WSLENV"] = (env.get("WSLENV", "") + ":SW_PANEL_SRC:SW_PANEL_DEST").strip(":")
+    env["SW_PANEL_SRC"] = src
+    env["SW_PANEL_DEST"] = dest
+    rc, out, err = run_cmd_env(["wsl", "-d", WSL_DISTRO, "--", "bash", "-c", script], timeout=180, env=env)
     lines = [ln.strip() for ln in out.replace("\x00", "").splitlines() if ln.strip()]
     if rc != 0 or not lines or not lines[-1].startswith("/"):
         detail = (err or out or "could not prepare the WSL copy").strip()
