@@ -164,6 +164,8 @@ A controller's vibration weaker than this stays off, and the rest is spread over
 
 Off by default: each controller is a player as soon as it connects, in the order the system lists them. On: a controller becomes a player only when you press one of its buttons, as the lowest player free, so the players choose their order and how many play. That press also reaches the game. When a game asks for more players than have joined, a prompt over the game waits for the others to press a button; B closes it.
 
+On iOS, the prompt shows connected controllers and player slots. Press A to confirm or B to cancel; Y lets players choose their order again. X splits or rejoins Joy-Cons when the displayed player arrangement supports it. The game menu remains available while the prompt is open. If an iOS-managed controller disconnects during play, the prompt also offers reassignment.
+
 ### Buttons by letter
 
 Off by default: the face buttons work by position, as on a Switch controller, where A is the right-hand button, B the bottom one, X the top one and Y the left one, so on an Xbox controller the right-hand B presses the game's A. On: a controller lettered as an Xbox controller is (A bottom, B right, X left, Y top) presses the game's button of the letter it shows, so the game's prompts match the letters: an Xbox or PlayStation controller (cross as A, circle as B, square as X, triangle as Y), a controller read as raw HID or wired USB Xbox One / Xbox 360 on the Mac, Steam's virtual controller and Valve's Steam Controller. Nintendo's controllers already have the Switch's letters in the Switch's places and do not change. Do not also swap A and B or X and Y in the Mac's Game Controllers settings: the two swaps undo each other.

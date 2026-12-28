@@ -1923,13 +1923,16 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTNSPredicateExpectation *open = [[XCTNSPredicateExpectation alloc] initWithPredicate:shown object:window];
     XCTAssertEqual([XCTWaiter waitForExpectations:@[open] timeout:5], XCTWaiterResultCompleted);
     XCTAssertEqual(duo_harness_state().players[0].buttons, 0u);
-    [right.input setPressed:YES button:GCInputButtonA];   // Switch B joins the second player and completes the prompt
+    [right.input setPressed:YES button:GCInputButtonA];   // Switch B joins the second player
+    XCTAssertEqual(duo_harness_state().connected_players, 3u);
+    [right.input setPressed:NO button:GCInputButtonA];
+    [left.input setPressed:YES button:GCInputButtonX];   // Switch A confirms after joining
     [self waitForExpectations:@[closed] timeout:5];
     XCTAssertEqual(result, 1);
     XCTAssertEqual(duo_harness_state().connected_players, 3u);
     XCTAssertEqual(right.playerIndex, GCControllerPlayerIndex2);
-    XCTAssertEqual(duo_harness_state().players[1].buttons, 0u, @"The button that closed the prompt is held back until release");
-    [right.input setPressed:NO button:GCInputButtonA];
+    XCTAssertEqual(duo_harness_state().players[0].buttons, 0u, @"The button that closed the prompt is held back until release");
+    [left.input setPressed:NO button:GCInputButtonX];
     XCTAssertEqual(duo_harness_state().players[0].buttons, DM_BTN_L, @"Both players' current input is restored on release");
     [right.input setPressed:YES button:GCInputButtonA];
     XCTAssertEqual(duo_harness_state().players[1].buttons, DM_BTN_B);

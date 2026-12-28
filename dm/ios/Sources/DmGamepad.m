@@ -37,6 +37,7 @@ extern void front_ios_return_to_menu(void);
 #include <stdatomic.h>
 #import "DmLayout.h"
 #import "DmGameMenu.h"
+#import "SwitchitupRuntime.h"
 
 enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
 enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME, C_OUTSIDE };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8); C_OUTSIDE: none, it landed beside the picture and goes to the game once it slides in
@@ -1055,20 +1056,29 @@ static const char *pad_name(GCController *c);
 static void pad_lights(GCController *c, int p);
 static void npad_name(int p, char *out, size_t cap);
 static int cp_poll(void);
+static int cp_is_active(void);
+static void cp_controller_joined(void);
+static void cp_controller_lost(int player);
+static void pads_release(void);
 static int s2pad_player(s2_pad *d);
 static void s2pad_read(s2_pad *d);
 static int g_merge_s2_rumble;   // DM_PAD_MERGE: player 1's rumble goes to the Switch 2 pads (merge_rumble_to_s2)
 static void merge_rumble_to_s2(int on);
-static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx, float ry) {
-    m = pad_map_apply(&g_padmap, m);
-    int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)c); if (p < 0 && !g_press_to_join) return;
+static int pad_join(GCController *c, uint64_t m) {
+    int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)c);
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: it joins at its first button, a press the game also gets
         char nb[16];
-        if (!m) return;
-        if ((p = pad_slot_take_lowest(&g_slots, (__bridge const void *)c, pad_name(c))) < 0) { LOG("controller '%s': a button pressed, but all %d players are taken", pad_name(c), DM_PLAYERS); return; }
+        if (!g_press_to_join || !pad_slot_ready(&g_slots, (__bridge const void *)c, m)) return -1;
+        if ((p = pad_slot_take_lowest(&g_slots, (__bridge const void *)c, pad_name(c))) < 0) { LOG("controller '%s': a button pressed, but all %d players are taken", pad_name(c), DM_PLAYERS); return -1; }
         g_held[p] = c; pad_lights(c, p); dm_motion_attach(c, p); dm_pad_players(pad_slot_mask(&g_slots));
         npad_name(p, nb, sizeof nb); LOG("controller '%s': a button pressed: player %d (npad %s)", pad_name(c), p + 1, nb);
+        cp_controller_joined();
     }
+    return p;
+}
+static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx, float ry) {
+    m = pad_map_apply(&g_padmap, m);
+    int p = pad_join(c, m); if (p < 0) { if (cp_is_active()) cp_poll(); return; }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
     if (g_merge_s2_rumble && m) merge_rumble_to_s2(0);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad
     dm_haptics_apple_controller(p, c);
@@ -1107,6 +1117,8 @@ static _Atomic int g_jc_split_mode = 0;   // 0 = Joined Pair (Dual Joy-Con P1), 
 static _Atomic int g_sw_kbd_active = 0;   // 1 while Switchitup in-game on-screen keyboard is open
 static uint64_t g_jc_pair_btns[2];        // cached buttons when merging separate L (0) + R (1) Joy-Cons
 static float g_jc_pair_stick[2][2];
+static int g_s2_off;   // the app is in the background or resigning
+static char g_jc_right_slot;
 
 // Per-controller profile table: 0=joyConL, 1=joyConR, 2=joyConPair, 3=pro, 4=xbox, 5=playstation, 6=generic
 enum { SW_PROF_COUNT = 7 };
@@ -1229,9 +1241,33 @@ static int sw_overlay_blocks_game(void) {
     return atomic_load(&g_sw_overlay_depth) > 0;
 }
 
+int sw_joycon_pair_state(void);
+static int sw_joycon_can_split(void) {
+    if (g_merge) return 0;
+    int pair = sw_joycon_pair_state();
+    if (pair == 2) {
+        GCController *combined = g_held[0];
+        return combined && [combined.productCategory containsString:@"Joy-Con"] &&
+            (!g_slots.owner[1] || g_slots.owner[1] == &g_jc_right_slot);
+    }
+    return pair == 1 && [g_held[0].productCategory isEqualToString:@"Nintendo Switch Joy-Con (L)"] &&
+        [g_held[1].productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"];
+}
 int sw_joycon_split_mode_get(void) { return atomic_load(&g_jc_split_mode); }
 void sw_joycon_split_mode_set(int split) {
     int v = split ? 1 : 0;
+    if (v && !sw_joycon_can_split()) {
+        LOG("[RED] Joy-Con split needs the pair in player 1 and an available player 2 slot");
+        return;
+    }
+    if (v && sw_joycon_pair_state() == 2 && !g_slots.owner[1]) {
+        if (pad_slot_take_lowest(&g_slots, &g_jc_right_slot, "Joy-Con (R)") != 1) {
+            LOG("[RED] Joy-Con split could not reserve player 2");
+            return;
+        }
+    }
+    if (!v && pad_slot_of(&g_slots, &g_jc_right_slot) >= 0)
+        pad_slot_free(&g_slots, &g_jc_right_slot);
     atomic_store(&g_jc_split_mode, v);
     [NSUserDefaults.standardUserDefaults setBool:(v != 0) forKey:@"sw.joycon.split"];
     if (v) {
@@ -1257,7 +1293,8 @@ int sw_joycon_pair_state(void) {
     return 0;
 }
 
-static void sw_report_combined_split(GCController *c, GCExtendedGamepad *g) {
+static void sw_combined_split_input(GCExtendedGamepad *g, uint64_t *left, uint64_t *right,
+                                    float *leftX, float *leftY, float *rightX, float *rightY) {
     // Software Virtual Split for an iPadOS system-combined Joy-Con (L/R):
     // Left Joy-Con (- / Player 1) held horizontally (SL/SR on top):
     //   Stick: sideways_x = +vertical_y, sideways_y = -vertical_x (verified working)
@@ -1295,7 +1332,13 @@ static void sw_report_combined_split(GCController *c, GCExtendedGamepad *g) {
     float p2y = -g.rightThumbstick.xAxis.value;
     float z2x = 0, z2y = 0;
     sw_apply_pad_profile(1, &m2, &p2x, &p2y, &z2x, &z2y);
+    *left = m1; *right = m2;
+    *leftX = p1x; *leftY = p1y; *rightX = p2x; *rightY = p2y;
+}
 
+static void sw_report_combined_split(GCController *c, GCExtendedGamepad *g) {
+    uint64_t m1, m2; float p1x, p1y, p2x, p2y;
+    sw_combined_split_input(g, &m1, &m2, &p1x, &p1y, &p2x, &p2y);
     int32_t st1[4], st2[4];
     stick_deadzone_stick_f(p1x, p1y, stick_deadzone_for(0, STICK_DEADZONE_GC_DEFAULT), &st1[0], &st1[1]);
     st1[2] = st1[3] = 0;
@@ -1307,7 +1350,6 @@ static void sw_report_combined_split(GCController *c, GCExtendedGamepad *g) {
     dm_haptics_apple_controller(0, c);
 }
 
-static void pads_release(void);
 static int sw_overlay_blocks_game(void);
 static void sw_check_menu_chord(GCController *c);
 static int sw_latch_holds(void);
@@ -1325,6 +1367,18 @@ static void read_pad(GCController *c) {
         if (!input) return;
         id<GCDirectionPadElement> stick = pad_live_stick(input);
         int isR = [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
+        if (!g_merge && g_press_to_join && pad_slot_of(&g_slots, (__bridge const void *)c) < 0 &&
+            pad_join(c, pad_map_apply(&g_padmap, pad_live_buttons(input))) < 0) {
+            if (cp_is_active()) cp_poll();
+            return;
+        }
+        if (cp_is_active()) {
+            uint64_t b = pad_live_buttons(input);
+            float sx = stick.xAxis.value, sy = stick.yAxis.value, zx = 0, zy = 0;
+            sw_apply_pad_profile(isR ? 1 : 0, &b, &sx, &sy, &zx, &zy);
+            pad_report(c, b, sx, sy, 0, 0);
+            return;
+        }
         // When two separate Joy-Cons (L + R) are connected and NOT split, merge them into Player 1 Dual Joy-Con!
         if (!atomic_load(&g_jc_split_mode) && sw_joycon_pair_state() == 1) {
             uint64_t b = pad_live_buttons(input);
@@ -1356,11 +1410,6 @@ static void read_pad(GCController *c) {
         pad_report(c, b, sx, sy, 0, 0);
         return;
     }
-    if (atomic_load(&g_jc_split_mode) && sw_joycon_pair_state() == 2 &&
-        ([(c.productCategory ?: @"") containsString:@"Joy-Con"])) {
-        sw_report_combined_split(c, g);
-        return;
-    }
     _Static_assert(DM_BTN_A == 1u << B_A && DM_BTN_B == 1u << B_B && DM_BTN_X == 1u << B_X && DM_BTN_Y == 1u << B_Y, "face button bits");
     uint64_t m = dm_pad_face(g);   // by position, a Nintendo pad by its labels
     #define K(btn, bit) if (btn.isPressed) m |= 1ull << bit
@@ -1372,6 +1421,11 @@ static void read_pad(GCController *c) {
     float lx = g.leftThumbstick.xAxis.value, ly = g.leftThumbstick.yAxis.value;
     float rx = g.rightThumbstick.xAxis.value, ry = g.rightThumbstick.yAxis.value;
     sw_apply_pad_profile(sw_classify_profile(c), &m, &lx, &ly, &rx, &ry);
+    if (!cp_is_active() && atomic_load(&g_jc_split_mode) && sw_joycon_pair_state() == 2 &&
+        ([(c.productCategory ?: @"") containsString:@"Joy-Con"])) {
+        sw_report_combined_split(c, g);
+        return;
+    }
     pad_report(c, m, lx, ly, rx, ry);
 }
 // Returns YES on first registration, so a controller waiting to join is logged once.
@@ -1383,12 +1437,12 @@ static BOOL pad_listen_ex(GCController *c, BOOL force) {
         GCControllerButtonInput *share = c.physicalInputProfile.buttons[GCInputButtonShare];
         if (share && (force || !share.pressedChangedHandler)) share.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
             (void)b; (void)v;
-            if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) dm_toggle_game_sidebar(); });
+            if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!g_s2_off) dm_toggle_game_sidebar(); });
         };
         GCControllerButtonInput *home = c.physicalInputProfile.buttons[GCInputButtonHome];
         if (home && (force || !home.pressedChangedHandler)) home.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
             (void)b; (void)v;
-            if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) dm_toggle_game_sidebar(); });
+            if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!g_s2_off) dm_toggle_game_sidebar(); });
         };
         if (!force && g.valueChangedHandler) return NO;
         g.valueChangedHandler = ^(GCExtendedGamepad *profile, GCControllerElement *el) {
@@ -1431,7 +1485,6 @@ static void npad_name(int p, char *out, size_t cap) { uint32_t id = dm_player_np
 // Switch 2 controllers over Bluetooth LE (pad_switch2_apple.h, shared with the Mac front end): a pad is a player's controller as a GameController one is, in the same slots.
 // iOS cannot give the transport this device's Bluetooth address, so a controller is used without bonding: hold Sync on it after each start of the game
 static const dm_switch2_front g_s2front;
-static int g_s2_off;   // the app is in the background or resigning: no Switch 2 input reaches the game
 static void pads_start(void) {
     pad_map_default(&g_padmap);
     const char *pm = getenv("DM_PAD_MAP");
@@ -1468,7 +1521,14 @@ static BOOL pads_merged(GCController *gone) {
 }
 static BOOL pads_slotted(GCController *gone) {
     NSArray<GCController *> *now = GCController.controllers; char nb[16]; BOOL waiting = NO;
+    int lostPlayer = -1;
+    if (atomic_load(&g_jc_split_mode) && gone &&
+        (gone == g_held[0] || gone == g_held[1]) &&
+        [gone.productCategory containsString:@"Joy-Con"]) {
+        sw_joycon_split_mode_set(0);
+    }
     for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] && (g_held[p] == gone || ![now containsObject:g_held[p]])) {
+        if (gone == g_held[p]) lostPlayer = p;
         npad_name(p, nb, sizeof nb); LOG("controller '%s' disconnected: player %d (npad %s) is free", pad_name(g_held[p]), p + 1, nb);
         pad_unlisten(g_held[p]); pad_lights(g_held[p], -1);
         dm_motion_detach(g_held[p], p);   // player 1's: the phone's gyro (if on) takes over from its next sample
@@ -1498,13 +1558,15 @@ static BOOL pads_slotted(GCController *gone) {
     }
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) if (pad_slot_of(&g_slots, d) < 0) waiting = YES;
     dm_pad_players(pad_slot_mask(&g_slots));
-    dispatch_async(dispatch_get_main_queue(), ^{ cp_poll(); });   // a controller came or went while the controller applet's prompt is up
+    dispatch_async(dispatch_get_main_queue(), ^{ cp_poll(); if (lostPlayer >= 0) cp_controller_lost(lostPlayer); });
     return waiting || pad_slot_mask(&g_slots) != 0;   // a controller waiting for its first press hides the touch gamepad too
 }
 // Nothing the controllers pressed stays pressed (resign active, user picker, controller prompt open); main queue
 static void pads_release(void) {
     if (g_merge) { if (merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0); return; }
     for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
+    int right = pad_slot_of(&g_slots, &g_jc_right_slot);
+    if (right >= 0) dm_pad_set_player(right, 0, 0, 0, 0, 0);
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { int p = s2pad_player(d); if (p >= 0) { dm_pad_set_player(p, 0, 0, 0, 0, 0); dm_joy_set(p, 0, 0, 0, 0); dm_joy_set(p, 1, 0, 0, 0); } }
 }
 // Each controller read as it is now (controller prompt closed); main queue
@@ -1534,25 +1596,64 @@ static void pads_reread(void) {
 // without) and the count follows. A and B are GameController's buttonA and buttonB on an extended pad, or the mapped A and B of a lone Joy-Con (the joining press does not count); the card's
 // Done and Cancel buttons take touches, and its scrim keeps every other touch from the game and the touch gamepad. The game gets no controller input while it is up, nor
 // until the A or B that closed it is let go. A front end passes the texts in the player's language as DM_CTRL_PROMPT_TEXT (cp_text). Main thread
-static ctrl_prompt g_cp; static int g_cp_confirm, g_cp_cancel, g_cp_ok;
-static UIView *g_cp_view; static UILabel *g_cp_count; static UIButton *g_cp_done_btn; static dispatch_semaphore_t g_cp_done;
+static ctrl_prompt g_cp; static int g_cp_confirm, g_cp_cancel, g_cp_ok, g_cp_x_up, g_cp_y_up, g_cp_force;
+static int g_cp_join_override, g_cp_previous_press_to_join;
+static int g_cp_lost_player = -1;
+static int cp_is_active(void) { return cp_blocks_input(g_cp.phase); }
+static UIView *g_cp_view; static UILabel *g_cp_count; static UIButton *g_cp_done_btn;
+static UIButton *g_cp_split_btn; static UIStackView *g_cp_slots; static NSString *g_cp_slots_signature; static dispatch_semaphore_t g_cp_done;
+static void cp_reassign(void);
+static int sw_controller_held(GCController *c);
 @interface DmCtrlPrompt : NSObject @end
 @implementation DmCtrlPrompt
 - (void)done { g_cp_confirm = 1; cp_poll(); }
 - (void)cancel { g_cp_cancel = 1; cp_poll(); }
+- (void)split { sw_joycon_split_mode_set(!sw_joycon_split_mode_get()); cp_poll(); }
+- (void)reassign { cp_reassign(); cp_poll(); }
 @end
 static DmCtrlPrompt *g_cp_target;
-static void cp_buttons(int *a, int *b) {
-    *a = *b = 0;
-    for (GCController *c in GCController.controllers) {
-        GCExtendedGamepad *g = c.extendedGamepad;
-        if (g) { *a |= g.buttonA.isPressed; *b |= g.buttonB.isPressed; }
-        else if (pad_usable(c)) {
-            uint64_t m = pad_live_buttons(c.input);
-            *a |= (m & DM_BTN_A) != 0; *b |= (m & DM_BTN_B) != 0;
-        }
+static void cp_reassign(void) {
+    if (g_merge) return;
+    if (!g_cp_join_override) {
+        g_cp_previous_press_to_join = g_press_to_join;
+        g_cp_join_override = 1;
     }
-    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2_pad_ab(&d->st, a, b);   // Switch 2 controllers (pad_switch2_apple.h)
+    if (sw_joycon_split_mode_get()) sw_joycon_split_mode_set(0);
+    pads_release();
+    for (int p = 0; p < DM_PLAYERS; p++) {
+        if (g_held[p]) {
+            pad_lights(g_held[p], -1);
+            dm_motion_detach(g_held[p], p);
+            g_held[p] = nil;
+        }
+        dm_haptics_apple_controller(p, nil);
+        dm_haptics_apple_set_sink(p, NULL);
+        dm_joy_set(p, 0, 0, 0, 0); dm_joy_set(p, 1, 0, 0, 0);
+        dm_joy_attach(p, 0);
+        dm_motion_clear_hid(p); dm_motion_clear_joy(p, 0); dm_motion_clear_joy(p, 1);
+        dm_pad_set_player(p, 0, 0, 0, 0, 0);
+    }
+    pad_slots_reset(&g_slots);
+    for (GCController *c in GCController.controllers)
+        if (pad_usable(c) && sw_controller_held(c)) pad_slot_hold_until_release(&g_slots, (__bridge const void *)c);
+    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) {
+        uint64_t m; int32_t st[4];
+        if (s2_pad_input(&d->st, &m, st) && m) pad_slot_hold_until_release(&g_slots, d);
+    }
+    g_press_to_join = 1;
+    dm_pad_players(0);
+    LOG("front end: player slots cleared; press a button on each controller to reassign");
+}
+static void cp_buttons(int *a, int *b) {
+    uint64_t buttons = sw_ui_pad_state(NULL, NULL);
+    *a = (buttons & DM_BTN_A) != 0;
+    *b = (buttons & DM_BTN_B) != 0;
+}
+static void cp_controller_joined(void) {
+    if (g_cp.phase != CP_OPEN) return;
+    uint64_t state = sw_ui_pad_state(NULL, NULL);
+    cp_joined(&g_cp, (state & DM_BTN_A) != 0, (state & DM_BTN_B) != 0);
+    g_cp_x_up = !(state & DM_BTN_X); g_cp_y_up = !(state & DM_BTN_Y);
 }
 static int cp_waiting(void) {   // connected controllers that are no player yet
     int n = 0;
@@ -1570,6 +1671,69 @@ static UIButton *cp_button(const char *title, SEL action, int primary) {
     UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
     [b addTarget:g_cp_target action:action forControlEvents:UIControlEventTouchUpInside]; return b;
 }
+static void cp_refresh_slots(void) {
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+    for (GCController *c in GCController.controllers) {
+        if (!pad_usable(c)) continue;
+        int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)c);
+        NSString *name = c.vendorName.length ? c.vendorName : @"Controller";
+        NSString *symbol = [c.productCategory containsString:@"Joy-Con"] ? @"switch.joycon" : @"gamecontroller";
+        if (atomic_load(&g_jc_split_mode) && sw_joycon_pair_state() == 2 && c == g_held[0]) {
+            [items addObject:@{@"name": @"Left Joy-Con", @"symbol": symbol, @"player": @0, @"present": @(YES)}];
+            [items addObject:@{@"name": @"Right Joy-Con", @"symbol": symbol, @"player": @1, @"present": @(YES)}];
+            continue;
+        }
+        [items addObject:@{@"name": name, @"symbol": symbol, @"player": @(p), @"present": @(YES)}];
+    }
+    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) {
+        int p = g_merge ? 0 : pad_slot_of(&g_slots, d);
+        [items addObject:@{@"name": d->name[0] ? @(d->name) : @"Controller", @"symbol": @"gamecontroller", @"player": @(p), @"present": @(YES)}];
+    }
+    [items sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        int pa = [a[@"player"] intValue], pb = [b[@"player"] intValue];
+        if (pa < 0) pa = DM_PLAYERS; if (pb < 0) pb = DM_PLAYERS;
+        return pa < pb ? NSOrderedAscending : pa > pb ? NSOrderedDescending : NSOrderedSame;
+    }];
+    int total = g_cp.max > 0 ? g_cp.max : g_cp.min;
+    if (total < 4) total = 4;
+    if (total > DM_PLAYERS) total = DM_PLAYERS;
+    NSMutableArray<NSDictionary *> *ordered = [NSMutableArray array];
+    NSMutableIndexSet *used = [NSMutableIndexSet indexSet];
+    for (int p = 0; p < total; p++) {
+        NSUInteger idx = [items indexOfObjectPassingTest:^BOOL(NSDictionary *item, NSUInteger i, BOOL *stop) {
+            (void)stop; return ![used containsIndex:i] && [item[@"player"] intValue] == p;
+        }];
+        if (idx == NSNotFound) [ordered addObject:@{@"name": @"Waiting", @"symbol": @"plus", @"player": @(p), @"present": @(NO)}];
+        else { [ordered addObject:items[idx]]; [used addIndex:idx]; }
+    }
+    for (NSUInteger i = 0; i < items.count; i++) if (![used containsIndex:i]) [ordered addObject:items[i]];
+    items = ordered;
+    NSString *signature = items.description;
+    if ([signature isEqualToString:g_cp_slots_signature]) return;
+    g_cp_slots_signature = signature;
+    for (UIView *view in g_cp_slots.arrangedSubviews) { [g_cp_slots removeArrangedSubview:view]; [view removeFromSuperview]; }
+    for (NSDictionary *item in items) {
+        int p = [item[@"player"] intValue];
+        BOOL present = [item[@"present"] boolValue];
+        UILabel *player = cp_label(p >= 0 ? [[NSString stringWithFormat:@"Player %d", p + 1] UTF8String] : (present ? "Ready to join" : "Open slot"), 13, UIFontWeightSemibold, 0.9);
+        UIImage *image = [UIImage systemImageNamed:item[@"symbol"]] ?: [UIImage systemImageNamed:@"gamecontroller"];
+        UIImageView *icon = [[UIImageView alloc] initWithImage:image];
+        icon.tintColor = present ? UIColor.whiteColor : [UIColor colorWithWhite:1 alpha:0.35];
+        icon.contentMode = UIViewContentModeScaleAspectFit;
+        [icon.heightAnchor constraintEqualToConstant:34].active = YES;
+        UILabel *name = cp_label([item[@"name"] UTF8String], 12, UIFontWeightRegular, 0.75);
+        UIStackView *tile = [[UIStackView alloc] initWithArrangedSubviews:@[player, icon, name]];
+        tile.axis = UILayoutConstraintAxisVertical; tile.alignment = UIStackViewAlignmentFill; tile.spacing = 9;
+        tile.layoutMargins = UIEdgeInsetsMake(12, 8, 12, 8); tile.layoutMarginsRelativeArrangement = YES;
+        tile.backgroundColor = [UIColor colorWithWhite:1 alpha:present ? 0.16 : 0.05];
+        tile.layer.cornerRadius = 10; tile.layer.borderWidth = 1;
+        tile.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+        [tile.widthAnchor constraintEqualToConstant:116].active = YES;
+        tile.isAccessibilityElement = YES;
+        tile.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", player.text, name.text];
+        [g_cp_slots addArrangedSubview:tile];
+    }
+}
 static void cp_show(void) {   // the card once per prompt; its count and its Done button follow each step
     const char *env = getenv("DM_CTRL_PROMPT_TEXT"); char t[CP_TEXTS][256];
     for (int i = 0; i < CP_TEXTS; i++) cp_text(env, i, &g_cp, t[i], sizeof t[i]);
@@ -1582,37 +1746,122 @@ static void cp_show(void) {   // the card once per prompt; its count and its Don
         scrim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
         g_cp_count = cp_label(t[CP_TEXT_COUNT], 20, UIFontWeightSemibold, 0.9);
         g_cp_done_btn = cp_button(t[CP_TEXT_DONE], @selector(done), 1);
+        g_cp_split_btn = cp_button("Split Joy-Cons", @selector(split), 0);
+        UIScrollView *scroller = [UIScrollView new];
+        scroller.showsHorizontalScrollIndicator = YES;
+        g_cp_slots = [UIStackView new]; g_cp_slots.axis = UILayoutConstraintAxisHorizontal; g_cp_slots.spacing = 10;
+        g_cp_slots.translatesAutoresizingMaskIntoConstraints = NO;
+        [scroller addSubview:g_cp_slots];
+        [NSLayoutConstraint activateConstraints:@[
+            [g_cp_slots.leadingAnchor constraintEqualToAnchor:scroller.contentLayoutGuide.leadingAnchor],
+            [g_cp_slots.trailingAnchor constraintEqualToAnchor:scroller.contentLayoutGuide.trailingAnchor],
+            [g_cp_slots.topAnchor constraintEqualToAnchor:scroller.contentLayoutGuide.topAnchor],
+            [g_cp_slots.bottomAnchor constraintEqualToAnchor:scroller.contentLayoutGuide.bottomAnchor],
+            [g_cp_slots.heightAnchor constraintEqualToAnchor:scroller.frameLayoutGuide.heightAnchor],
+            [scroller.heightAnchor constraintEqualToConstant:126]
+        ]];
+        UIButton *reassign = cp_button("Y  Change Player Order", @selector(reassign), 0);
+        reassign.hidden = g_merge;
         UIStackView *actions = [[UIStackView alloc] initWithArrangedSubviews:@[g_cp_done_btn, cp_button(t[CP_TEXT_CANCEL], @selector(cancel), 0)]];
         actions.spacing = 16; actions.distribution = UIStackViewDistributionFillEqually;
-        UIStackView *card = [[UIStackView alloc] initWithArrangedSubviews:@[cp_label(t[CP_TEXT_TITLE], 26, UIFontWeightBold, 1), cp_label(t[CP_TEXT_HINT], 17, UIFontWeightRegular, 0.6), g_cp_count, actions]];
+        NSString *title = g_cp_lost_player >= 0 ? [NSString stringWithFormat:@"Player %d disconnected", g_cp_lost_player + 1] : @(t[CP_TEXT_TITLE]);
+        UIStackView *card = [[UIStackView alloc] initWithArrangedSubviews:@[cp_label(title.UTF8String, 26, UIFontWeightBold, 1), cp_label(t[CP_TEXT_HINT], 17, UIFontWeightRegular, 0.6), scroller, g_cp_count, g_cp_split_btn, reassign, actions]];
         card.axis = UILayoutConstraintAxisVertical; card.spacing = 14; [card setCustomSpacing:28 afterView:g_cp_count];
         card.layoutMargins = UIEdgeInsetsMake(32, 36, 28, 36); card.layoutMarginsRelativeArrangement = YES;
         card.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.11 alpha:1]; card.layer.cornerRadius = 28;
         card.translatesAutoresizingMaskIntoConstraints = NO;
-        [scrim addSubview:card];
-        NSLayoutConstraint *wide = [card.widthAnchor constraintEqualToConstant:520]; wide.priority = UILayoutPriorityDefaultHigh;   // narrower on a narrow screen
-        [NSLayoutConstraint activateConstraints:@[[card.centerXAnchor constraintEqualToAnchor:scrim.centerXAnchor], [card.centerYAnchor constraintEqualToAnchor:scrim.centerYAnchor],
-            [card.widthAnchor constraintLessThanOrEqualToAnchor:scrim.widthAnchor constant:-32], wide]];
+        UIScrollView *vertical = [UIScrollView new]; vertical.translatesAutoresizingMaskIntoConstraints = NO;
+        [vertical addSubview:card]; [scrim addSubview:vertical];
+        NSLayoutConstraint *wide = [vertical.widthAnchor constraintEqualToConstant:680]; wide.priority = UILayoutPriorityDefaultHigh;
+        NSLayoutConstraint *naturalHeight = [vertical.heightAnchor constraintEqualToAnchor:card.heightAnchor]; naturalHeight.priority = UILayoutPriorityDefaultHigh;
+        [NSLayoutConstraint activateConstraints:@[
+            [vertical.centerXAnchor constraintEqualToAnchor:scrim.centerXAnchor], [vertical.centerYAnchor constraintEqualToAnchor:scrim.centerYAnchor],
+            [vertical.widthAnchor constraintLessThanOrEqualToAnchor:scrim.widthAnchor constant:-32],
+            [vertical.heightAnchor constraintLessThanOrEqualToAnchor:scrim.heightAnchor constant:-32], wide, naturalHeight,
+            [card.leadingAnchor constraintEqualToAnchor:vertical.contentLayoutGuide.leadingAnchor],
+            [card.trailingAnchor constraintEqualToAnchor:vertical.contentLayoutGuide.trailingAnchor],
+            [card.topAnchor constraintEqualToAnchor:vertical.contentLayoutGuide.topAnchor],
+            [card.bottomAnchor constraintEqualToAnchor:vertical.contentLayoutGuide.bottomAnchor],
+            [card.widthAnchor constraintEqualToAnchor:vertical.frameLayoutGuide.widthAnchor]
+        ]];
         [w addSubview:scrim]; g_cp_view = scrim;
     }
+    cp_refresh_slots();
     g_cp_count.text = @(t[CP_TEXT_COUNT]);
     g_cp_done_btn.enabled = cp_can_confirm(&g_cp);
+    BOOL hasPair = sw_joycon_pair_state() != 0;
+    BOOL split = sw_joycon_split_mode_get() != 0;
+    g_cp_split_btn.hidden = !hasPair;
+    g_cp_split_btn.enabled = split || sw_joycon_can_split();
+    UIButtonConfiguration *splitConfig = g_cp_split_btn.configuration;
+    splitConfig.title = split ? @"X  Rejoin Joy-Cons" : (g_cp_split_btn.enabled ? @"X  Split Joy-Cons (2 players)" : @"Split requires Joy-Cons in players 1 and 2");
+    g_cp_split_btn.configuration = splitConfig;
 }
 // One step of the prompt (a button, a touch on the card, a controller joining, coming or going); returns whether it keeps the game's input
 static int cp_poll(void) {
     if (g_cp.phase == CP_IDLE) return 0;
-    int a, b, joined = dm_players_reported(); cp_buttons(&a, &b);
+    if (!g_cp_force && dm_game_sidebar_is_open()) return 1;
+    int joined = dm_players_reported(), toggled = 0;
+    if (g_cp.phase == CP_OPEN) {
+        uint64_t state = sw_ui_pad_state(NULL, NULL);
+        int x = (state & DM_BTN_X) != 0, y = (state & DM_BTN_Y) != 0;
+        if (joined != g_cp.joined) g_cp_x_up = !x;
+        else if (!x) g_cp_x_up = 1;
+        else if (g_cp_x_up) {
+            g_cp_x_up = 0;
+            if (sw_joycon_pair_state() && (sw_joycon_split_mode_get() || sw_joycon_can_split())) {
+                sw_joycon_split_mode_set(!sw_joycon_split_mode_get());
+                toggled = 1;
+            }
+            joined = dm_players_reported();
+        }
+        if (joined != g_cp.joined) g_cp_y_up = !y;
+        else if (!y) g_cp_y_up = 1;
+        else if (g_cp_y_up && !g_merge) {
+            g_cp_y_up = 0;
+            cp_reassign();
+            joined = dm_players_reported();
+            toggled = 1;
+        }
+    }
+    int a, b; cp_buttons(&a, &b);
+    if (toggled) { g_cp.a_up = !a; g_cp.b_up = !b; }
     int confirm = g_cp_confirm, cancel = g_cp_cancel; g_cp_confirm = g_cp_cancel = 0;
     cp_phase was = g_cp.phase, ph = cp_step(&g_cp, joined, cp_waiting(), a, b, confirm, cancel);
     if (was == CP_OPEN && ph == CP_OPEN) cp_show();
     if (was == CP_OPEN && ph != CP_OPEN) {
-        [g_cp_view removeFromSuperview]; g_cp_view = nil; g_cp_count = nil; g_cp_done_btn = nil;
+        if (g_cp_join_override) {
+            g_press_to_join = g_cp_previous_press_to_join;
+            g_cp_join_override = 0;
+        }
+        [g_cp_view removeFromSuperview]; g_cp_view = nil; g_cp_count = nil; g_cp_done_btn = nil; g_cp_split_btn = nil; g_cp_slots = nil; g_cp_slots_signature = nil;
         LOG("front end: controller prompt closed: %d players (%s)", joined, g_cp.ok ? "done" : "canceled");
-        g_cp_ok = g_cp.ok; dispatch_semaphore_signal(g_cp_done);
+        g_cp_ok = g_cp.ok;
+        if (g_cp_done) { dispatch_semaphore_signal(g_cp_done); g_cp_done = nil; }
         ph = cp_step(&g_cp, joined, 0, a, b, 0, 0);   // nothing held: the game has its input at once
     }
     if (ph == CP_IDLE) { pads_reread(); return 0; }   // each controller read as it is now
     return 1;
+}
+void dm_gamepad_cancel_prompt(void) {
+    if (g_cp.phase != CP_OPEN) return;
+    g_cp_cancel = 1; g_cp_force = 1;
+    cp_poll();
+    g_cp_force = 0;
+}
+static void cp_controller_lost(int player) {
+    char title[32];
+    if (g_s2_off || !g_view.window || !front_metal_layer() || sw_game_is_suspended() ||
+        !sw_active_title_id(title, sizeof title) || g_cp.phase != CP_IDLE || dm_game_sidebar_is_open()) return;
+    [g_view reset]; kbd_reset(); dm_touch_set(NULL, 0); pads_release();
+    int a, b; cp_buttons(&a, &b);
+    g_cp_done = nil; g_cp_lost_player = player;
+    cp_open(&g_cp, 1, DM_PLAYERS, dm_players_reported(), a, b);
+    g_cp.require_confirm = 1;
+    uint64_t state = sw_ui_pad_state(NULL, NULL);
+    g_cp_x_up = !(state & DM_BTN_X); g_cp_y_up = !(state & DM_BTN_Y);
+    LOG("front end: player %d disconnected; opening controller reassignment", player + 1);
+    cp_show(); cp_poll();
 }
 static int cp_handle_key(GCKeyCode code, BOOL pressed) {
     if (!cp_blocks_input(g_cp.phase)) return 0;
@@ -1626,16 +1875,26 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed) {
 int front_ctrl_support(int min, int max) {
     if (!front_metal_layer()) return -1;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block int accepted = 0;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_cp.phase == CP_OPEN && g_cp_done) {
+            LOG("[RED] controller prompt: another game prompt is already open");
+            dispatch_semaphore_signal(done); return;
+        }
+        dm_gamepad_cancel_prompt();
         [g_view reset]; kbd_reset(); dm_touch_set(NULL, 0);   // nothing the game held stays pressed while the prompt has the input
         pads_release();
         int a, b; cp_buttons(&a, &b);
-        g_cp_done = done; cp_open(&g_cp, min, max, dm_players_reported(), a, b);
+        accepted = 1;
+        g_cp_done = done; g_cp_lost_player = -1; cp_open(&g_cp, min, max, dm_players_reported(), a, b);
+        g_cp.require_confirm = 1;
+        uint64_t state = sw_ui_pad_state(NULL, NULL);
+        g_cp_x_up = !(state & DM_BTN_X); g_cp_y_up = !(state & DM_BTN_Y);
         LOG("front end: controller prompt open: %d to %d players wanted, %d in, %d controllers waiting to join", min, max, g_cp.joined, cp_waiting());
         cp_show(); cp_poll();
     });
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    return g_cp_ok;
+    return accepted ? g_cp_ok : 0;
 }
 static int s2pad_player(s2_pad *d) { return g_merge ? 0 : pad_slot_of(&g_slots, d); }
 // DM_PAD_MERGE: player 1's rumble follows the controller last used, as pad_report hands it to a GameController one (as front_mac.m)
@@ -1652,17 +1911,18 @@ static int s2pad_blocked(void) { return g_s2_off || cp_blocks_input(g_cp.phase);
 static void s2pad_read(s2_pad *d) {
     if (g_s2_off) return;
     int cap = s2_capture_down();
-    if (cap && !g_s2_cap_held && !cp_blocks_input(g_cp.phase)) dm_toggle_game_sidebar();
+    if (cap && !g_s2_cap_held) dm_toggle_game_sidebar();
     g_s2_cap_held = cap;
     int p = s2pad_player(d);
     uint64_t m; int32_t st[4]; if (!s2_pad_input(&d->st, &m, st)) return;
     m = pad_map_apply(&g_padmap, m);
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: it joins at its first button, as a GameController one does (pad_report)
         char nb[16];
-        if (!g_press_to_join || !m) return;
+        if (!g_press_to_join || !pad_slot_ready(&g_slots, d, m)) { if (cp_is_active()) cp_poll(); return; }
         if ((p = pad_slot_take_lowest(&g_slots, d, d->name)) < 0) { LOG("controller '%s' (Bluetooth): a button pressed, but all %d players are taken", d->name, DM_PLAYERS); return; }
         dm_pad_players(pad_slot_mask(&g_slots)); dm_haptics_apple_set_sink(p, dm_switch2_rumble);   // its rumble goes over Bluetooth, not to a Core Haptics engine
         npad_name(p, nb, sizeof nb); LOG("controller '%s' (Bluetooth): a button pressed: player %d (npad %s)", d->name, p + 1, nb);
+        cp_controller_joined();
         [g_view padsChanged:nil];   // the touch gamepad hides
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
@@ -1767,6 +2027,12 @@ static int sw_controller_held(GCController *c) {
 static int sw_latch_holds(void) {
     if (!atomic_load(&g_sw_release_latch)) return 0;
     for (GCController *c in GCController.controllers) if (sw_controller_held(c)) return 1;
+    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) {
+        uint64_t buttons; int32_t st[4];
+        if (s2_pad_input(&d->st, &buttons, st) &&
+            (buttons || abs(st[0]) > DM_STICK_MAX * 0.4f || abs(st[1]) > DM_STICK_MAX * 0.4f ||
+             abs(st[2]) > DM_STICK_MAX * 0.4f || abs(st[3]) > DM_STICK_MAX * 0.4f)) return 1;
+    }
     atomic_store(&g_sw_release_latch, 0);
     return 0;
 }
@@ -1798,7 +2064,20 @@ uint64_t sw_ui_pad_state(float *lx, float *ly) {
         GCExtendedGamepad *g = c.extendedGamepad;
         uint64_t m = 0;
         float x = 0, y = 0;
-        if (g) {
+        if (g && atomic_load(&g_jc_split_mode) && sw_joycon_pair_state() == 2 &&
+            [(c.productCategory ?: @"") containsString:@"Joy-Con"]) {
+            uint64_t left, right; float rx, ry;
+            sw_combined_split_input(g, &left, &right, &x, &y, &rx, &ry);
+            m = left | right;
+            if (rx < -0.55f) m |= DM_BTN_LEFT;
+            if (rx > 0.55f) m |= DM_BTN_RIGHT;
+            if (ry > 0.55f) m |= DM_BTN_UP;
+            if (ry < -0.55f) m |= DM_BTN_DOWN;
+            if (x < -0.55f) m |= DM_BTN_LEFT;
+            if (x > 0.55f) m |= DM_BTN_RIGHT;
+            if (y > 0.55f) m |= DM_BTN_UP;
+            if (y < -0.55f) m |= DM_BTN_DOWN;
+        } else if (g) {
             m = dm_pad_face(g);
             if (g.leftShoulder.pressed) m |= 1ull << B_L;
             if (g.rightShoulder.pressed) m |= 1ull << B_R;
@@ -1826,6 +2105,19 @@ uint64_t sw_ui_pad_state(float *lx, float *ly) {
             int isR = [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
             sw_apply_pad_profile(isR ? 1 : 0, &m, &x, &y, NULL, NULL);
         }
+        out |= m;
+        if (fabsf(x) > fabsf(sx)) sx = x;
+        if (fabsf(y) > fabsf(sy)) sy = y;
+    }
+    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) {
+        uint64_t m; int32_t st[4];
+        if (!s2_pad_input(&d->st, &m, st)) continue;
+        m = pad_map_apply(&g_padmap, m);
+        float x = (float)st[0] / DM_STICK_MAX, y = (float)st[1] / DM_STICK_MAX;
+        if (x < -0.55f) m |= DM_BTN_LEFT;
+        if (x > 0.55f) m |= DM_BTN_RIGHT;
+        if (y > 0.55f) m |= DM_BTN_UP;
+        if (y < -0.55f) m |= DM_BTN_DOWN;
         out |= m;
         if (fabsf(x) > fabsf(sx)) sx = x;
         if (fabsf(y) > fabsf(sy)) sy = y;

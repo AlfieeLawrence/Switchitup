@@ -112,6 +112,28 @@ int main(void) {
     CHECK(dm_game_load_file(p1) == 1, "load raw game profile");
     CHECK(!strcmp(DM_GAME_ID, "0400C3F00006E000"), "raw title_id");
     CHECK(DM_GAME_PROGRAM_ID == 0x0400C3F00006E000ull, "raw hexadecimal program_id");
+    write_file(p1,
+        "title_id\t0400C3F00006E000\n"
+        "build\tv0\t1.0.0\tmain=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tsdk=cccccccccccccccccccccccccccccccc\tsubsdk9=99999999999999999999999999999999\tsubsdk0=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+        "build\tv1\t1.8.0\tmain=dddddddddddddddddddddddddddddddd\tsubsdk0=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\tsubsdk1=ffffffffffffffffffffffffffffffff\tsdk=cccccccccccccccccccccccccccccccc\n"
+        "modules\tmain subsdk0 subsdk1 sdk\n");
+    CHECK(dm_game_load_file(p1) == 1, "load raw multi-build profile");
+    CHECK(dm_game_cur()->nbuild_modules == 2, "raw build rows name each build's modules");
+    if (dm_game_cur()->nbuild_modules == 2) {
+        CHECK(!strcmp(dm_game_cur()->build_modules[0].key, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "raw base build ID");
+        CHECK(!strcmp(dm_game_cur()->build_modules[0].val, "main subsdk0 sdk"), "raw base excludes update-only module");
+        CHECK(!strcmp(dm_game_cur()->build_modules[1].val, "main subsdk0 subsdk1 sdk"), "raw update includes update-only module");
+    }
+    CHECK(dm_game_cur()->ndisplay_versions == 2, "raw build rows preserve display versions");
+    write_file(p1,
+        "modules\tmain subsdk0 sdk\n"
+        "build\tv0\t1.0\tmain=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tsdk=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+        "build\tv1\t1.1\tmain=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tsubsdk0=cccccccccccccccccccccccccccccccc\tsdk=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n");
+    CHECK(dm_game_load_file(p1), "load repeated main build ID");
+    CHECK(dm_game_cur()->nbuild_modules == 1 && !strcmp(dm_game_cur()->build_modules[0].val, "main subsdk0 sdk"), "last row wins for repeated main build ID");
+    write_file(p1, "name\tBroken\nbuild\tv0\t1.0.0\tmain=\n");
+    CHECK(!dm_game_load_file(p1), "reject malformed raw build entry");
+    CHECK(!strcmp(DM_GAME_NAME, "default"), "failed profile load leaves safe defaults");
     write_file(p1, "title_id\t0100000000010000\nprogram_id\t0100000000010000\n");
     CHECK(dm_game_load_file(p1) == 1, "load numeric-only raw game profile");
     CHECK(DM_GAME_PROGRAM_ID == 0x0100000000010000ull, "numeric-only program_id is hexadecimal");

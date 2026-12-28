@@ -20,6 +20,7 @@ typedef struct {
     int joined;       // the players the game sees (dm_players_reported) at the last step
     int a_up, b_up;   // A and B have been up since the prompt opened or a player last joined: a button held then does not count
     int ok;           // the answer once settled: 1 done, 0 canceled
+    int require_confirm; // keep the prompt open for explicit confirmation after players join
 } ctrl_prompt;
 
 // Opens the prompt with the buttons as they are now (pressed on any controller)
@@ -27,8 +28,13 @@ static inline void cp_open(ctrl_prompt *q, int min, int max, int joined, int a, 
     *q = (ctrl_prompt){.phase = CP_OPEN, .min = min, .max = max, .joined = joined, .a_up = !a, .b_up = !b};
 }
 
+// A physical controller may join player 1 without changing the reported player count.
+static inline void cp_joined(ctrl_prompt *q, int a, int b) {
+    if (q->phase == CP_OPEN) { q->a_up = !a; q->b_up = !b; }
+}
+
 // One step: joined = the players the game sees, waiting = connected controllers that are no player yet, a / b = A / B pressed on any controller (a press that makes a controller
-// join changes joined, so it does not count), confirm / cancel = a key pressed (Return, Escape) or a touch on the prompt's buttons since the last step
+// join changes joined, so it does not count; call cp_joined if that count may stay the same), confirm / cancel = a key pressed (Return, Escape) or a touch on the prompt's buttons since the last step
 static inline cp_phase cp_step(ctrl_prompt *q, int joined, int waiting, int a, int b, int confirm, int cancel) {
     switch (q->phase) {
     case CP_IDLE:
@@ -38,7 +44,7 @@ static inline cp_phase cp_step(ctrl_prompt *q, int joined, int waiting, int a, i
         if (!a) q->a_up = 1;
         if (!b) q->b_up = 1;
         if ((b && q->b_up) || cancel) { q->phase = CP_SETTLE; q->ok = 0; }   // with A and B at once the safe one wins
-        else if (joined >= q->min && ((a && q->a_up) || confirm || (q->max > 0 && joined >= q->max) || !waiting)) { q->phase = CP_SETTLE; q->ok = 1; }
+        else if (joined >= q->min && ((a && q->a_up) || confirm || (!q->require_confirm && ((q->max > 0 && joined >= q->max) || !waiting)))) { q->phase = CP_SETTLE; q->ok = 1; }
         break;
     case CP_SETTLE:
         if (!a && !b) q->phase = CP_IDLE;

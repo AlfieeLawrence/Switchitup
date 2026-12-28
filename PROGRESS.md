@@ -1,0 +1,49 @@
+# Switchitup progress log
+
+Short handoff notes for whoever picks this up next. Newest first.
+
+## 2026-12-28 — test16 branch built, awaiting iPad test
+
+- Branch `wip/copilot-test15-16`, commit `fa56189` (Copilot's test15+test16 WIP, committed as found). Picker-selection and menu-accent fixes were already in `5bda06e` — not redone.
+- `Switchitup-test16.ipa` built clean in WSL2 (SHA-256 `c5b75624385fa5e8f52aa401c0a416b736981e7dfbfd217cf48d3306d8ba9940`), copied to `C:\Users\alfie\Downloads\`. Plain IPA, no games bundled.
+- Verified: `t_game_profile` (44 checks) and `t_ctrl_prompt` (38 checks) pass; `test_staged_game_code` + `test_package_picker` pass (need `swiftc` on PATH).
+
+### Building on this PC (WSL2 Ubuntu-24.04)
+
+The Windows checkout cannot build directly: `dm/tools/linux_host/bin/*` are text-file "symlinks" (`../tool.sh`) that only work in a real Linux filesystem. Clone into ext4 first:
+
+```sh
+git clone --no-hardlinks --branch <branch> "/mnt/c/Users/alfie/Local Documents/Switchitup" ~/switchitup-wsl
+cd ~/switchitup-wsl/dm/tools/linux_host && . ./env.sh
+export PATH="/home/alfie/.local/share/gamestopad/swift/usr/bin:$PATH"
+cd ~/switchitup-wsl && python3 scripts/build_switchitup_ipa.py --out /home/alfie/Switchitup-testNN.ipa
+cp /home/alfie/Switchitup-testNN.ipa "/mnt/c/Users/alfie/Downloads/"
+```
+
+Host tests on Linux need a `mach-o/dyld.h` shim for `_NSGetExecutablePath` (readlink `/proc/self/exe`); compile `t_game_profile.c ../game_profile.c` and `t_ctrl_prompt.c` with `-I<shimdir>`.
+
+### What test16 changes (for the iPad test)
+
+- `game_profile.c` parses raw `build` rows from a package's `game_profile.tsv` — fixes Mario Kart World base game loading the update-only `subsdk1` module (test15 crash fix, needs on-device retest).
+- Controller prompt (`ctrl_prompt.h`, `DmGamepad.m`): stays open until explicit A-confirm; player tiles, Y reassign, X Joy-Con split, disconnect-reassignment prompt; Switch 2 Bluetooth pads now reach `sw_ui_pad_state` (in-game menu reader).
+- `SwitchitupModels.swift`: security-scoped access held while checking external folder (false "drive disconnected" fix); staged game code kept when a second copy of a title is added (`SwitchStagedGameCode.swift`), Force Sign prompts in README/docs.
+- `front_ios.m`: controller prompt cancelled on quit / return-to-menu.
+
+### iPad test checklist (test16)
+
+1. Launch Mario Kart World (`0400C3F00006E000`) — should get past the previous `subsdk1.fixups.tsv` abort into gameplay.
+2. External drive: plug in, Add Game → Play from External Drive; confirm no false "external drive disconnected" warning; launch a game from it.
+3. Controllers: connect 2 controllers, enter a game that asks for players — prompt should show player tiles and wait for explicit confirm; try Y reassign and X Joy-Con split if Joy-Cons attached; try a Switch 2 controller over Bluetooth and open the in-game menu (Home/Share).
+4. Settings: open in-game Settings/sidebar — should not crash (accent fix from `5bda06e`).
+5. Shaders: note whether shader prep repeats per launch (Zelda reused its archive last time; MK log was incomplete — still undiagnosed).
+6. After each test pull `log.txt`, `log.prev.txt`, `switchitup-diagnostic.log` from the app container over USB **before** relaunching.
+
+App container: `/Documents/Data/Application/9A417FC8-329C-4F1E-A838-06F7D31D77F6/Documents/` via `C:\Users\alfie\gamestopad-win-work\ios-venv\Scripts\python.exe -m pymobiledevice3`.
+
+### Still open / next phases
+
+- Local co-op with brother's Switch (in-room LAN via hle_ldn/ldn_mitm).
+- Real external microSD gameplay testing.
+- Joy-Con split-stick and amiibo wheel testing.
+- Optional .p12 signing and refresh; GitHub Releases + Actions CI.
+- Undiagnosed: shader prep repeating (see checklist 5).

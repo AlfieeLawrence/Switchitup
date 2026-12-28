@@ -1438,6 +1438,12 @@ struct SwitchitupRootView: View {
     }
 
     private func launchOrResume(_ pkg: SwitchGamePackage) {
+        let title = pkg.titleID.uppercased()
+        let validTitle = title.count == 16 && title.unicodeScalars.allSatisfy {
+            CharacterSet(charactersIn: "0123456789ABCDEF").contains($0)
+        }
+        let diagnosticTitle = validTitle ? title : "invalid-title"
+        SwitchDiagnostics.record("Launch requested: \(diagnosticTitle), \(pkg.isExternal ? "external" : "internal")")
         do { _ = try SwitchSaveLocation.shared.readyURL() }
         catch { launchError = "Saves are unavailable: \(error.localizedDescription)"; return }
         library.recordGamePlayed(pkg.titleID)
@@ -1490,8 +1496,10 @@ struct SwitchitupRootView: View {
             errBuf.count
         )
         if ok != 0 {
+            SwitchDiagnostics.record("Launch accepted: \(diagnosticTitle)")
             onLaunchGame()
         } else {
+            SwitchDiagnostics.record("Launch rejected: \(diagnosticTitle)")
             // Re-attach UI on failure
             pad.start()
             controllers.startObserving()

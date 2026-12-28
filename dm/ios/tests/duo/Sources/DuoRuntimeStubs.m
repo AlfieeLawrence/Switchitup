@@ -99,6 +99,11 @@ void dm_motion_clear(int player) {
     g_state.controller_motion_mask &= ~(1u << player);
     pthread_mutex_unlock(&g_input_lock);
 }
+void dm_motion_clear_hid(int player) { (void)player; }
+void dm_motion_clear_joy(int player, int side) { (void)player; (void)side; }
+void dm_joy_attach(int player, uint32_t sides) { (void)player; (void)sides; }
+int sw_active_title_id(char *out, size_t cap) { if (cap) out[0] = '\0'; return 0; }
+bool sw_game_is_suspended(void) { return false; }
 
 uint32_t dm_player_npad(int player) { return player == 0 ? 0x20 : (uint32_t)player; }
 
