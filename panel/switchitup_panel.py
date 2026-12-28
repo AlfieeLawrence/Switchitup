@@ -1088,49 +1088,54 @@ HTML = """<!doctype html>
 </header>
 <main>
   <section class="card">
-    <h2>1. Convert Game or Update <span style="font-size:12px;color:var(--muted);font-weight:500;">Reuses WSL2 caches automatically</span></h2>
-    <p class="sub">Browse for an original Switch game or update (.nup / .nsp / .nsz / .xci / .xcz, a split package, or an extracted dump folder with base/exefs and base/romfs) or a folder. It is extracted, its code rewritten and its shaders prepared, then saved as a .swpkg (or .swupd for an update). A cached WSL2 build of the same version is reused. Title ID and name fill in automatically.</p>
-    <div class="row">
-      <div>
-        <label>Quick-Pick Cached WSL2 Build (fastest — no rebuild)</label>
-        <div class="input-group">
-          <select id="cachedSelect" onchange="applyCachedBuild()"><option value="">Scanning ~/gamestopad-builds...</option></select>
-          <button class="secondary" onclick="refreshCached()">Scan</button>
-        </div>
-      </div>
-      <div>
-        <label>Game or Update File / Folder</label>
-        <div class="input-group">
-          <input id="inputPath" placeholder="e.g. C:\\Games\\Game.nup or cached build folder" onchange="inputChosen()"/>
-          <button class="secondary" onclick="browseInto('inputPath','file')">File</button>
-          <button class="secondary" onclick="browseInto('inputPath','folder')">Folder</button>
-        </div>
-      </div>
-    </div>
-    <div class="row">
-      <div><label>Display Name (auto-detected)</label><input id="gName" placeholder="Auto-detected from game"/></div>
-      <div><label>Title ID (auto-detected)</label><input id="gTid" placeholder="16-hex Title ID"/></div>
-      <div><label>Version</label><input id="gVer" placeholder="Auto-detected from game"/></div>
-    </div>
-    <div class="checkbox-row">
-      <label><input type="checkbox" id="gIsUpd"/> Package as Update / DLC (.swupd)</label>
-      <label><input type="checkbox" id="gIncludeMsl" checked/> Include Metal Shaders</label>
-      <label><input type="checkbox" id="gReuseData"/> Game data is already on the iPad (leave RomFS.img out)</label>
-    </div>
+    <h2>Convert a game</h2>
+    <p class="sub">Choose a game file or an extracted game folder, then click Convert. Updates, DLC and other options are under Advanced.</p>
     <div class="actions">
-      <button onclick="convertGame()">Convert to Switchitup Package</button>
-      <button class="secondary" onclick="openFolder('pkg')">Open Packages Folder</button>
+      <button class="secondary" onclick="browseInto('inputPath','file')">Choose File</button>
+      <button class="secondary" onclick="browseInto('inputPath','folder')">Choose Folder</button>
+    </div>
+    <p id="selectedGame" class="sub" style="margin-top:14px;">No game selected.</p>
+    <div class="actions">
+      <button onclick="convertGame()">Convert</button>
+      <button class="secondary" onclick="openFolder('pkg')">Open output folder</button>
+    </div>
+    <div id="convertProgress" style="display:none;margin-top:14px;">
+      <p id="convertStatus" class="sub">Starting…</p>
+      <pre class="log" id="convertLog"></pre>
     </div>
     <details>
-      <summary>Advanced: Manual patched / extract / shaders / RomFS / icon paths</summary>
+      <summary>Advanced</summary>
       <div class="row" style="margin-top:12px;">
-        <div><label>Patched Modules Folder</label><input id="gPatched" placeholder="Optional override"/></div>
-        <div><label>Extract Folder (control.nacp / icon.jpg)</label><input id="gExtract" placeholder="Optional override"/></div>
+        <div>
+          <label>Or type a file or folder path</label>
+          <input id="inputPath" placeholder="Game file or extracted dump folder" onchange="inputChosen()"/>
+        </div>
+        <div>
+          <label>Cached build</label>
+          <div class="input-group">
+            <select id="cachedSelect" onchange="applyCachedBuild()"><option value="">Scanning cached builds...</option></select>
+            <button class="secondary" onclick="refreshCached()">Scan</button>
+          </div>
+        </div>
       </div>
       <div class="row">
-        <div><label>Compiled Metal Shaders Folder</label><input id="gMsl" placeholder="Optional override"/></div>
-        <div><label>RomFS.img or Folder</label><input id="gRomfs" placeholder="Optional override"/></div>
-        <div><label>Custom Icon PNG/JPG</label><input id="gIcon" placeholder="Optional override"/></div>
+        <div><label>Display name</label><input id="gName" placeholder="Filled in automatically"/></div>
+        <div><label>Title ID</label><input id="gTid" placeholder="Filled in automatically"/></div>
+        <div><label>Version</label><input id="gVer" placeholder="Filled in automatically"/></div>
+      </div>
+      <div class="checkbox-row">
+        <label><input type="checkbox" id="gIsUpd"/> Package as an update or DLC (.swupd)</label>
+        <label><input type="checkbox" id="gIncludeMsl" checked/> Include Metal shaders</label>
+        <label><input type="checkbox" id="gReuseData"/> Game data is already on the iPad (leave RomFS.img out)</label>
+      </div>
+      <div class="row">
+        <div><label>Patched modules folder</label><input id="gPatched" placeholder="Optional"/></div>
+        <div><label>Extract folder (control.nacp / icon.jpg)</label><input id="gExtract" placeholder="Optional"/></div>
+      </div>
+      <div class="row">
+        <div><label>Compiled Metal shaders folder</label><input id="gMsl" placeholder="Optional"/></div>
+        <div><label>RomFS.img or folder</label><input id="gRomfs" placeholder="Optional"/></div>
+        <div><label>Custom icon PNG/JPG</label><input id="gIcon" placeholder="Optional"/></div>
       </div>
     </details>
   </section>
@@ -1238,13 +1243,21 @@ async function inputChosen() {
   document.getElementById("gVer").value = "";
   document.getElementById("gIsUpd").checked = false;
   const path = document.getElementById("inputPath").value.trim();
-  if (!path) return;
+  const shown = document.getElementById("selectedGame");
+  if (!path) { shown.textContent = "No game selected."; return; }
+  shown.textContent = "Checking " + path + "…";
   const d = await api("/api/inspect?path=" + encodeURIComponent(path));
   if (document.getElementById("inputPath").value.trim() !== path) return;
   if (d.title_id) document.getElementById("gTid").value = d.title_id;
   if (d.name) document.getElementById("gName").value = d.name;
   if (d.version) document.getElementById("gVer").value = d.version;
   document.getElementById("gIsUpd").checked = !!d.is_update;
+  if (d.ok === false) {
+    shown.textContent = "Could not read this selection: " + (d.error || "unknown game");
+    return;
+  }
+  const bits = [d.name || "Game", d.title_id || "", d.is_update ? "update" : "game"];
+  shown.textContent = "Selected: " + bits.filter(Boolean).join(" · ") + " — " + path;
 }
 function applyCachedBuild() {
   const idx = document.getElementById("cachedSelect").value;
@@ -1252,6 +1265,7 @@ function applyCachedBuild() {
   const b = cachedBuilds[Number(idx)];
   if (!b) return;
   document.getElementById("inputPath").value = "";
+  document.getElementById("selectedGame").textContent = "Selected cached build: " + (b.name || b.title_id || "build");
   document.getElementById("gName").value = b.name || "";
   document.getElementById("gTid").value = b.title_id || "";
   document.getElementById("gVer").value = b.version || "1.0.0";
@@ -1360,6 +1374,16 @@ function watchJob(jid) {
     document.getElementById("logTitle").textContent = j.title + " — " + j.status.toUpperCase();
     const pre = document.getElementById("logOut");
     pre.textContent = (j.lines || []).join("\n"); pre.scrollTop = pre.scrollHeight;
+    const box = document.getElementById("convertProgress");
+    if (box && /convert/i.test(j.title || "")) {
+      box.style.display = "block";
+      const ok = j.status === "ok" || j.status === "done" || j.status === "success";
+      const status = j.status === "running" ? "Converting…" : (ok ? "Finished." : ("Stopped: " + j.status));
+      document.getElementById("convertStatus").textContent = (j.title || "Conversion") + " — " + status;
+      const clog = document.getElementById("convertLog");
+      clog.textContent = (j.lines || []).join("\n");
+      clog.scrollTop = clog.scrollHeight;
+    }
     if (j.status === "running") setTimeout(poll, 700); else refreshPackages();
   }; poll();
 }
