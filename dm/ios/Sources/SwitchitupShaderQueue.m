@@ -1,24 +1,24 @@
-// SwitchitupShaderQueue.m: prepare another installed game's shader libraries while a different game is running.
-//
-// The running game's pipeline preparation is bound to process-wide state: the loaded shader map (g_shmap),
-// the metallib directory, the pipeline archive folder (DM_PSO_ARCHIVE), the depth mode and the warm counters.
-// Driving that path for a second game would mix the two games' shaders and caches.
-//
-// This queue never touches that state. It opens the other game's own msl folder or b-<chain>.img, loads each
-// metallib with the shared Metal device and creates its functions, which is the device-wide Metal compile of
-// those libraries. Progress is a count written only into that game's own PipelineCache folder.
-// It does not write the other game's pso_archive: pipeline descriptors depend on the running game's state.
-// Work is serial, background QoS, paced, and pauses while memory headroom is low. The saved count resumes later.
+// SwitchitupShaderQueue.m: prepare another installed game's shaders and Metal 4 pipeline archive in the background.
+// Calls dm_bg_prepare_game_pso() in nvn_mtl.m so the compiled bases are written to that game's own pso_archive/
+// in the exact indexed format that nvn_mtl.m reuses on launch, while coordinating with g_ser_mu so active gameplay
+// never stalls or crashes. Works for both internal and external storage.
 #import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
 #include <os/proc.h>
 #include <stdatomic.h>
-#include <unistd.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <string.h>
 #include "SwitchitupRuntime.h"
-#include "../../gfx/nvn/msl_image.h"
-#include "../../gfx/nvn/dmsh_chain.h"
+
+extern int dm_bg_prepare_game_pso(const char *dm_dir,
+                                  const char *msl_dir,
+                                  const char *cache_dir,
+                                  const _Atomic int *cancel_flag,
+                                  int (*should_pause)(void),
+                                  int (*is_game_active)(void),
+                                  void (*on_progress)(long done, long total, int state),
+                                  char *err_out,
+                                  size_t err_cap);
 
 static NSMutableArray<NSDictionary *> *g_queue;
 static NSLock *g_lock;
@@ -27,6 +27,8 @@ static _Atomic int g_cancel;
 static _Atomic int g_state;   // 0 idle, 1 running, 2 paused for memory, 3 done, 4 failed
 static _Atomic long g_done, g_total;
 static char g_tid[32];
+static char g_name[160];
+static char g_err[384];
 
 static void ensure(void) {
     static dispatch_once_t once;
@@ -36,97 +38,61 @@ static void ensure(void) {
     });
 }
 
-static NSString *progress_path(NSString *dir) {
-    return [dir stringByAppendingPathComponent:@"shader_library_prepare.txt"];
-}
-
-static long read_progress(NSString *dir) {
-    NSString *s = [NSString stringWithContentsOfFile:progress_path(dir) encoding:NSUTF8StringEncoding error:nil];
-    return s ? MAX(0, s.integerValue) : 0;
-}
-
-static void write_progress(NSString *dir, long done) {
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    [[NSString stringWithFormat:@"%ld\n", done] writeToFile:progress_path(dir) atomically:YES encoding:NSUTF8StringEncoding error:nil];
-}
-
 static int memory_low(void) {
     size_t avail = os_proc_available_memory();
     return avail > 0 && avail < (size_t)512 * 1024 * 1024;
 }
 
-static void compile_library(id<MTLDevice> dev, NSData *data) {
-    if (!data.length) return;
-    NSError *err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithData:dispatch_data_create(data.bytes, data.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:&err];
-    if (!lib) return;
-    for (NSString *name in lib.functionNames) {
-        @autoreleasepool { (void)[lib newFunctionWithName:name]; }
-    }
+static int game_is_actively_playing(void) {
+    char active[32] = {0};
+    return sw_active_title_id(active, sizeof active) && !sw_game_is_suspended();
 }
 
-static NSArray<NSData *> *load_libraries(NSString *mslDir) {
-    NSMutableArray<NSData *> *out = [NSMutableArray array];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *chain = [NSString stringWithFormat:@"b-%s", DMSH_CHAIN];
-    NSString *folder = [mslDir stringByAppendingPathComponent:chain];
-    BOOL isDir = NO;
-    if ([fm fileExistsAtPath:folder isDirectory:&isDir] && isDir) {
-        for (NSString *name in [[fm contentsOfDirectoryAtPath:folder error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
-            if (![name hasSuffix:@".metallib"]) continue;
-            NSData *d = [NSData dataWithContentsOfFile:[folder stringByAppendingPathComponent:name] options:NSDataReadingMappedIfSafe error:nil];
-            if (d) [out addObject:d];
-        }
-        if (out.count) return out;
-    }
-    NSString *img = [folder stringByAppendingString:@".img"];
-    romfs_img *m = romfs_image_open(img.fileSystemRepresentation);
-    if (!m) return out;
-    for (uint64_t i = 1; i < m->n; i++) {
-        const img_ent *x = &m->e[i];
-        if (!x->type || x->nlen < 9) continue;
-        if (memcmp(m->names + x->name + x->nlen - 9, ".metallib", 9)) continue;
-        msl_map f;
-        if (!msl_image_map(m, x, &f)) continue;
-        NSData *d = [NSData dataWithBytes:f.data length:f.size];
-        munmap(f.base, f.base_len);
-        if (d) [out addObject:d];
-    }
-    romfs_image_close(m);
-    return out;
+static void on_pso_progress(long done, long total, int state) {
+    atomic_store(&g_total, total);
+    atomic_store(&g_done, done);
+    atomic_store(&g_state, state);
 }
 
 static void run_one(NSDictionary *job) {
     NSString *tid = job[@"tid"];
+    NSString *name = job[@"name"];
+    NSString *dm = job[@"dm"];
     NSString *msl = job[@"msl"];
-    NSString *prog = job[@"progress"];
+    NSString *cache = job[@"cache"];
+
+    [g_lock lock];
     strlcpy(g_tid, tid.UTF8String ?: "", sizeof g_tid);
+    strlcpy(g_name, (name.length ? name : tid).UTF8String ?: "", sizeof g_name);
+    g_err[0] = 0;
+    [g_lock unlock];
+
+    atomic_store(&g_done, 0);
+    atomic_store(&g_total, 0);
     atomic_store(&g_state, 1);
-    NSArray<NSData *> *libs = load_libraries(msl);
-    long total = (long)libs.count;
-    long done = read_progress(prog);
-    if (done > total) done = 0;
-    atomic_store(&g_total, total);
-    atomic_store(&g_done, done);
-    if (total == 0) { atomic_store(&g_state, 4); return; }
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    if (!dev) { atomic_store(&g_state, 4); return; }
+
     pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
-    for (long i = done; i < total; i++) {
-        if (atomic_load(&g_cancel)) { write_progress(prog, i); atomic_store(&g_state, 0); return; }
-        while (memory_low()) {
-            atomic_store(&g_state, 2);
-            write_progress(prog, i);
-            if (atomic_load(&g_cancel)) { atomic_store(&g_state, 0); return; }
-            usleep(500000);
-        }
-        atomic_store(&g_state, 1);
-        @autoreleasepool { compile_library(dev, libs[(NSUInteger)i]); }
-        atomic_store(&g_done, i + 1);
-        write_progress(prog, i + 1);
-        usleep(30000);
+    char err_buf[384] = {0};
+    int rc = dm_bg_prepare_game_pso(dm.fileSystemRepresentation,
+                                    msl.fileSystemRepresentation,
+                                    cache.fileSystemRepresentation,
+                                    &g_cancel,
+                                    memory_low,
+                                    game_is_actively_playing,
+                                    on_pso_progress,
+                                    err_buf,
+                                    sizeof err_buf);
+    if (rc == 0) {
+        atomic_store(&g_state, 3);
+    } else if (rc == 1) {
+        atomic_store(&g_state, 0);
+    } else {
+        [g_lock lock];
+        strlcpy(g_err, err_buf[0] ? err_buf : "Could not prepare shaders.", sizeof g_err);
+        [g_lock unlock];
+        atomic_store(&g_state, 4);
     }
-    atomic_store(&g_state, 3);
+    front_ios_bg_bar_refresh();
 }
 
 static void pump(void) {
@@ -145,17 +111,52 @@ static void pump(void) {
     });
 }
 
-void sw_shader_queue_start(const char *title_id, const char *msl_dir, const char *progress_dir) {
-    if (!title_id || !msl_dir || !progress_dir) return;
+void sw_shader_queue_start_ex(const char *title_id,
+                              const char *game_name,
+                              const char *dm_dir,
+                              const char *msl_dir,
+                              const char *cache_dir) {
+    if (!title_id || !*title_id || !dm_dir || !*dm_dir || !msl_dir || !*msl_dir || !cache_dir || !*cache_dir) return;
     ensure();
-    NSDictionary *job = @{ @"tid": @(title_id), @"msl": @(msl_dir), @"progress": @(progress_dir) };
+    NSString *tidStr = @(title_id);
+    NSString *nameStr = (game_name && *game_name) ? @(game_name) : tidStr;
+    NSDictionary *job = @{
+        @"tid": tidStr,
+        @"name": nameStr,
+        @"dm": @(dm_dir),
+        @"msl": @(msl_dir),
+        @"cache": @(cache_dir),
+    };
     [g_lock lock];
     BOOL dup = NO;
-    if (g_tid[0] && !strcmp(g_tid, title_id) && (atomic_load(&g_state) == 1 || atomic_load(&g_state) == 2)) dup = YES;
-    for (NSDictionary *q in g_queue) if ([q[@"tid"] isEqualToString:job[@"tid"]]) dup = YES;
-    if (!dup) [g_queue addObject:job];
+    int curState = atomic_load(&g_state);
+    if (g_tid[0] && !strcmp(g_tid, title_id) && (curState == 1 || curState == 2)) dup = YES;
+    for (NSDictionary *q in g_queue) {
+        if ([q[@"tid"] isEqualToString:tidStr]) { dup = YES; break; }
+    }
+    if (!dup) {
+        [g_queue addObject:job];
+        if (!atomic_load(&g_running)) {
+            strlcpy(g_tid, tidStr.UTF8String ?: "", sizeof g_tid);
+            strlcpy(g_name, nameStr.UTF8String ?: "", sizeof g_name);
+            g_err[0] = 0;
+            atomic_store(&g_done, 0);
+            atomic_store(&g_total, 0);
+            atomic_store(&g_state, 1);
+        }
+    }
     [g_lock unlock];
-    if (!dup) pump();
+    if (!dup) {
+        pump();
+        front_ios_bg_bar_refresh();
+    }
+}
+
+void sw_shader_queue_start(const char *title_id, const char *msl_dir, const char *progress_dir) {
+    if (!title_id || !msl_dir || !progress_dir) return;
+    NSString *msl = @(msl_dir);
+    NSString *dm = [[msl stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"dm"];
+    sw_shader_queue_start_ex(title_id, title_id, dm.fileSystemRepresentation, msl_dir, progress_dir);
 }
 
 void sw_shader_queue_cancel(void) {
@@ -163,12 +164,41 @@ void sw_shader_queue_cancel(void) {
     atomic_store(&g_cancel, 1);
     [g_lock lock];
     [g_queue removeAllObjects];
+    if (!atomic_load(&g_running)) {
+        atomic_store(&g_state, 0);
+        g_err[0] = 0;
+    }
     [g_lock unlock];
+    front_ios_bg_bar_refresh();
+}
+
+void sw_shader_queue_dismiss(void) {
+    ensure();
+    int st = atomic_load(&g_state);
+    if (st == 3 || st == 4) {
+        [g_lock lock];
+        atomic_store(&g_state, 0);
+        g_err[0] = 0;
+        [g_lock unlock];
+        front_ios_bg_bar_refresh();
+    }
 }
 
 int sw_shader_queue_progress(char *title_id, size_t cap, long *done, long *total, int *state) {
+    return sw_shader_queue_status(title_id, cap, NULL, 0, NULL, 0, done, total, state);
+}
+
+int sw_shader_queue_status(char *title_id, size_t tid_cap,
+                           char *game_name, size_t name_cap,
+                           char *err_out, size_t err_cap,
+                           long *done, long *total, int *state) {
+    ensure();
     int st = atomic_load(&g_state);
-    if (title_id && cap) strlcpy(title_id, g_tid, cap);
+    [g_lock lock];
+    if (title_id && tid_cap) strlcpy(title_id, g_tid, tid_cap);
+    if (game_name && name_cap) strlcpy(game_name, g_name, name_cap);
+    if (err_out && err_cap) strlcpy(err_out, g_err, err_cap);
+    [g_lock unlock];
     if (done) *done = atomic_load(&g_done);
     if (total) *total = atomic_load(&g_total);
     if (state) *state = st;

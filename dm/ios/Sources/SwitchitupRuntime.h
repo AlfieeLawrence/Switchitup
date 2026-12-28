@@ -113,12 +113,24 @@ int sw_overlay_input_depth(void);
 uint64_t sw_ui_pad_state(float *lx, float *ly);
 void sw_gamepad_reattach_listeners(void);
 
-// Prepare another installed game's shader libraries while a different game is running.
-// Does not use the running game's shader map, shader directory or pipeline archive.
+// Prepare another installed game's shaders & Metal 4 pipeline archive in the background.
+// Does not touch the running game's shader map, shader directory, or pipeline archive.
+void sw_shader_queue_start_ex(const char *title_id,
+                              const char *game_name,
+                              const char *dm_dir,
+                              const char *msl_dir,
+                              const char *cache_dir);
 void sw_shader_queue_start(const char *title_id, const char *msl_dir, const char *progress_dir);
 void sw_shader_queue_cancel(void);
+void sw_shader_queue_dismiss(void);
 // state: 0 idle, 1 running, 2 paused for memory, 3 done, 4 failed. Returns 1 while running or paused.
 int sw_shader_queue_progress(char *title_id, size_t cap, long *done, long *total, int *state);
+int sw_shader_queue_status(char *title_id, size_t tid_cap,
+                           char *game_name, size_t name_cap,
+                           char *err_out, size_t err_cap,
+                           long *done, long *total, int *state);
+// Refresh the in-game bottom-centre shader progress bar immediately (front_ios.m).
+void front_ios_bg_bar_refresh(void);
 
 #ifdef __cplusplus
 }

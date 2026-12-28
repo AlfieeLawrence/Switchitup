@@ -51,6 +51,7 @@ static void screen_refresh(void);
 static void front_ios_audio_watch(void);
 static void front_ios_audio_mute_changed(void);
 static UILabel *front_ios_fps_label(void);
+static UIView *g_bg_bar_box;
 static void front_bg_bar_start(void);
 
 @interface DmGameView : UIView
@@ -251,16 +252,28 @@ static void launcher_done(void) { [g_root startGame]; }
     if (![line isEqualToString:self.layoutLog]) { self.layoutLog = line; LOG("front end: layout %s", line.UTF8String); }
     self.pad.frame = b;
     dm_gamepad_arrange(self.pad, layout);
-    if (g_metrics && !g_metrics.hidden) {
+    CGRect hudSafe = CGRectIntersection(layout.controls, UIEdgeInsetsInsetRect(b, gameInsets));
+    CGFloat hudU = layout.separated ? MIN(MIN(hudSafe.size.height / 430.0, hudSafe.size.width / 700.0), 1.3) : MIN(b.size.height / 430.0, 1.3);
+    CGFloat hudTopY = floor(CGRectGetMinY(hudSafe) + 22 * hudU - 12);
+    if (self.fps) {   // top-left-of-centre free stretch: right of L3 (102 + 17 u), well left of −
+        self.fps.frame = CGRectMake(floor(CGRectGetMinX(hudSafe) + 130 * hudU), hudTopY, 66, 24);
+        [self.view bringSubviewToFront:self.fps];
+    }
+    if (g_metrics && !g_metrics.hidden) {   // mirror top-right-of-centre free stretch: right of +, left of R3 (102 + 17 u)
         [g_metrics sizeToFit];
-        CGFloat mw = MAX(80, g_metrics.bounds.size.width + 16);
-        g_metrics.frame = CGRectMake(floor((b.size.width - mw) / 2), b.size.height > 0 ? self.view.safeAreaInsets.top + 6 : 6, mw, 22);
+        CGFloat leftBound = floor(CGRectGetMidX(hudSafe) + 92 * hudU);
+        CGFloat rightBound = floor(CGRectGetMaxX(hudSafe) - 130 * hudU);
+        CGFloat availW = MAX(96, rightBound - leftBound);
+        CGFloat mw = MIN(availW, MAX(76, ceil(g_metrics.bounds.size.width) + 18));
+        g_metrics.frame = CGRectMake(floor(rightBound - mw), hudTopY, mw, 24);
         [self.view bringSubviewToFront:g_metrics];
     }
-    if (self.fps) {   // the top row's free stretch: right of DmGamepad.m's L3 key (102 + 17 of its units from the safe edge), level with − / + (22 units down); u is its unit
-        CGRect s = CGRectIntersection(layout.controls, UIEdgeInsetsInsetRect(b, gameInsets));
-        CGFloat u = layout.separated ? MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3) : MIN(b.size.height / 430.0, 1.3);
-        self.fps.frame = CGRectMake(floor(CGRectGetMinX(s) + 130 * u), floor(CGRectGetMinY(s) + 22 * u - 11), 64, 22);
+    if (g_bg_bar_box && !g_bg_bar_box.hidden) {   // bottom-centre free zone: clear of D-pad (left), A/B/X/Y (right), and top controls
+        CGFloat bw = MIN(310, MAX(220, b.size.width - 40));
+        CGFloat bh = g_bg_bar_box.bounds.size.height > 0 ? g_bg_bar_box.bounds.size.height : 44;
+        CGFloat by = b.size.height - self.view.safeAreaInsets.bottom - 12 - bh;
+        g_bg_bar_box.frame = CGRectMake(floor((b.size.width - bw) / 2), floor(by), bw, bh);
+        [self.view bringSubviewToFront:g_bg_bar_box];
     }
 }
 - (void)showFPS:(BOOL)on {   // the frame-rate counter: DM_SHOW_FPS at Play, then the in-game menu
@@ -450,8 +463,9 @@ static void front_ios_power_watch(void) {
 uint64_t mtl_present_count(void);
 static UILabel *front_ios_fps_label(void) {
     UILabel *l = [UILabel new];
-    l.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold]; l.textColor = UIColor.whiteColor; l.textAlignment = NSTextAlignmentCenter;
-    l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45]; l.layer.cornerRadius = 6; l.layer.masksToBounds = YES; l.userInteractionEnabled = NO;
+    l.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold]; l.textColor = UIColor.whiteColor; l.textAlignment = NSTextAlignmentCenter;
+    l.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.09 alpha:0.68]; l.layer.cornerRadius = 11; l.layer.masksToBounds = YES;
+    l.layer.borderWidth = 1.0; l.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor; l.userInteractionEnabled = NO;
     l.text = @"-- fps";
     __block uint64_t n0 = mtl_present_count(); __block double t0 = CACurrentMediaTime();
     [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
@@ -504,16 +518,19 @@ static void front_ios_metrics_tick(void) {
     if ([d boolForKey:@"sw.hud.ram"]) {
         uint64_t used = 0, avail = 0;
         sw_memory_stats(&used, &avail);
-        [parts addObject:[NSString stringWithFormat:@"RAM %.0f MB", used / 1048576.0]];
+        double mb = used / 1048576.0;
+        if (mb >= 1024.0) [parts addObject:[NSString stringWithFormat:@"RAM %.2f GB", mb / 1024.0]];
+        else [parts addObject:[NSString stringWithFormat:@"RAM %.0f MB", mb]];
     }
     if ([d boolForKey:@"sw.hud.cpu"]) {
         double cpu = front_ios_cpu_percent();
         if (cpu >= 0) [parts addObject:[NSString stringWithFormat:@"CPU %.0f%%", cpu]];
         else [parts addObject:@"CPU --"];
     }
-    if ([d boolForKey:@"sw.hud.thermal"]) [parts addObject:[NSString stringWithFormat:@"Thermal %@", front_ios_thermal_name()]];
-    g_metrics.text = [parts componentsJoinedByString:@"   "];
-    g_metrics.hidden = parts.count == 0;
+    if ([d boolForKey:@"sw.hud.thermal"]) [parts addObject:front_ios_thermal_name()];
+    g_metrics.text = [parts componentsJoinedByString:@"  •  "];
+    g_metrics.hidden = (parts.count == 0) || sw_game_is_suspended();
+    [g_root.view setNeedsLayout];
 }
 
 void front_ios_metrics_refresh(void) {
@@ -522,12 +539,15 @@ void front_ios_metrics_refresh(void) {
         BOOL any = [d boolForKey:@"sw.hud.ram"] || [d boolForKey:@"sw.hud.cpu"] || [d boolForKey:@"sw.hud.thermal"];
         if (any && !g_metrics && g_root.view) {
             g_metrics = [UILabel new];
-            g_metrics.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
+            g_metrics.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
             g_metrics.textColor = UIColor.whiteColor;
             g_metrics.textAlignment = NSTextAlignmentCenter;
-            g_metrics.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
-            g_metrics.layer.cornerRadius = 6;
+            g_metrics.lineBreakMode = NSLineBreakByTruncatingTail;
+            g_metrics.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.09 alpha:0.68];
+            g_metrics.layer.cornerRadius = 11;
             g_metrics.layer.masksToBounds = YES;
+            g_metrics.layer.borderWidth = 1.0;
+            g_metrics.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
             g_metrics.userInteractionEnabled = NO;
             [g_root.view addSubview:g_metrics];
         }
@@ -576,66 +596,138 @@ static void front_progress_dismiss(void) {
 static UIView *g_bg_bar_box;
 static UIProgressView *g_bg_bar;
 static UILabel *g_bg_bar_label;
+static UILabel *g_bg_bar_pct;
 static NSTimer *g_bg_bar_timer;
+static int g_bg_bar_terminal_ticks;
 
 static void front_bg_bar_hide(void) {
     [g_bg_bar_timer invalidate]; g_bg_bar_timer = nil;
+    g_bg_bar_terminal_ticks = 0;
     [g_bg_bar_box removeFromSuperview];
-    g_bg_bar_box = nil; g_bg_bar = nil; g_bg_bar_label = nil;
+    g_bg_bar_box = nil; g_bg_bar = nil; g_bg_bar_label = nil; g_bg_bar_pct = nil;
 }
 
 static void front_bg_bar_tick(void) {
+    if (sw_game_is_suspended() || !g_root || !g_root.game || g_root.game.hidden) {
+        if (g_bg_bar_box) g_bg_bar_box.hidden = YES;
+        return;
+    }
     long done = 0, total = 0; int phase = 0;
-    char qtid[32] = ""; long qdone = 0, qtotal = 0; int qstate = 0;
-    int queue = sw_shader_queue_progress(qtid, sizeof qtid, &qdone, &qtotal, &qstate);
+    char qtid[32] = "", qname[160] = "", qerr[384] = "";
+    long qdone = 0, qtotal = 0; int qstate = 0;
+    int queue = sw_shader_queue_status(qtid, sizeof qtid, qname, sizeof qname, qerr, sizeof qerr, &qdone, &qtotal, &qstate);
     int playnow = dm_pso_playnow_progress(&done, &total, &phase);
-    if (!playnow && !queue && qstate != 3) { front_bg_bar_hide(); return; }
-    if (!playnow && !queue && qstate == 3) {
-        // Show completion briefly, then hide.
-        static int shown_done;
-        if (shown_done) { front_bg_bar_hide(); return; }
-        shown_done = 1;
+    if (!playnow && !queue && qstate != 3 && qstate != 4) { front_bg_bar_hide(); return; }
+    if (!playnow && !queue && (qstate == 3 || qstate == 4)) {
+        // Show completion/error briefly (3 s for done, 6 s for error), then hide.
+        int limit = (qstate == 4) ? 12 : 6;
+        if (++g_bg_bar_terminal_ticks > limit) { front_bg_bar_hide(); return; }
+    } else {
+        g_bg_bar_terminal_ticks = 0;
     }
     if (!g_bg_bar_box) {
         UIView *root = g_root.view; if (!root) return;
-        CGFloat w = 220, h = 36;
-        g_bg_bar_box = [[UIView alloc] initWithFrame:CGRectMake(floor((root.bounds.size.width - w) / 2), root.safeAreaInsets.top + 8, w, h)];
-        g_bg_bar_box.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin;
-        g_bg_bar_box.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
-        g_bg_bar_box.layer.cornerRadius = 8;
+        CGFloat w = MIN(310, MAX(220, root.bounds.size.width - 40)), h = 44;
+        CGFloat y = root.bounds.size.height - root.safeAreaInsets.bottom - 12 - h;
+        g_bg_bar_box = [[UIView alloc] initWithFrame:CGRectMake(floor((root.bounds.size.width - w) / 2), floor(y), w, h)];
+        g_bg_bar_box.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin;
+        g_bg_bar_box.backgroundColor = [UIColor colorWithRed:0.08 green:0.09 blue:0.11 alpha:0.90];
+        g_bg_bar_box.layer.cornerRadius = 14;
+        g_bg_bar_box.layer.borderWidth = 1.0;
+        g_bg_bar_box.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
         g_bg_bar_box.userInteractionEnabled = NO;
-        g_bg_bar_label = [[UILabel alloc] initWithFrame:CGRectMake(8, 3, w - 16, 16)];
-        g_bg_bar_label.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightSemibold];
+
+        g_bg_bar_label = [[UILabel alloc] initWithFrame:CGRectMake(14, 7, w - 62, 16)];
+        g_bg_bar_label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        g_bg_bar_label.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
         g_bg_bar_label.textColor = UIColor.whiteColor;
-        g_bg_bar_label.textAlignment = NSTextAlignmentCenter;
+        g_bg_bar_label.lineBreakMode = NSLineBreakByTruncatingTail;
+
+        g_bg_bar_pct = [[UILabel alloc] initWithFrame:CGRectMake(w - 48, 7, 34, 16)];
+        g_bg_bar_pct.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        g_bg_bar_pct.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightBold];
+        g_bg_bar_pct.textColor = [UIColor colorWithWhite:1 alpha:0.82];
+        g_bg_bar_pct.textAlignment = NSTextAlignmentRight;
+
         g_bg_bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-        g_bg_bar.frame = CGRectMake(10, 22, w - 20, 4);
-        g_bg_bar.progressTintColor = [UIColor colorWithRed:0.06 green:0.72 blue:0.42 alpha:1];
+        g_bg_bar.frame = CGRectMake(14, 29, w - 28, 5);
+        g_bg_bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        g_bg_bar.trackTintColor = [UIColor colorWithWhite:1 alpha:0.18];
+        g_bg_bar.layer.cornerRadius = 2.5;
+        g_bg_bar.clipsToBounds = YES;
+
         [g_bg_bar_box addSubview:g_bg_bar_label];
+        [g_bg_bar_box addSubview:g_bg_bar_pct];
         [g_bg_bar_box addSubview:g_bg_bar];
         [root addSubview:g_bg_bar_box];
+        [root setNeedsLayout];
     }
+    g_bg_bar_box.hidden = NO;
+    UIColor *green = [UIColor colorWithRed:0.06 green:0.72 blue:0.42 alpha:1];
+    UIColor *amber = [UIColor colorWithRed:0.96 green:0.65 blue:0.14 alpha:1];
+    UIColor *coral = [UIColor colorWithRed:0.95 green:0.35 blue:0.35 alpha:1];
     if (playnow) {
         NSString *kind = phase == 2 ? @"Pipelines" : @"Shaders";
+        g_bg_bar.progressTintColor = green;
         if (total <= 0) {
             g_bg_bar_label.text = [NSString stringWithFormat:@"%@ installing…", kind];
+            g_bg_bar_pct.text = @"";
             g_bg_bar.progress = 0;
         } else {
-            g_bg_bar_label.text = [NSString stringWithFormat:@"%@ %ld of %ld", kind, done, total];
-            g_bg_bar.progress = (float)done / (float)total;
+            float frac = MIN(1.0f, MAX(0.0f, (float)done / (float)total));
+            g_bg_bar_label.text = [NSString stringWithFormat:@"%@ • %ld / %ld", kind, done, total];
+            g_bg_bar_pct.text = [NSString stringWithFormat:@"%d%%", (int)(frac * 100.0f)];
+            g_bg_bar.progress = frac;
         }
     } else {
-        NSString *state = qstate == 2 ? @"paused" : (qstate == 3 ? @"done" : @"preparing");
-        g_bg_bar_label.text = [NSString stringWithFormat:@"Other game shaders %ld of %ld (%@)", qdone, qtotal, state];
-        g_bg_bar.progress = qtotal > 0 ? (float)qdone / (float)qtotal : 0;
+        NSString *displayName = qname[0] ? @(qname) : (qtid[0] ? @(qtid) : @"Other game");
+        if (qstate == 4) {
+            g_bg_bar.progressTintColor = coral;
+            g_bg_bar_label.text = [NSString stringWithFormat:@"Failed (%@): %s", displayName, qerr[0] ? qerr : "error"];
+            g_bg_bar_pct.text = @"!";
+            g_bg_bar.progress = 1.0f;
+        } else if (qstate == 3) {
+            g_bg_bar.progressTintColor = green;
+            g_bg_bar_label.text = [NSString stringWithFormat:@"%@ • Shaders ready", displayName];
+            g_bg_bar_pct.text = @"100%";
+            g_bg_bar.progress = 1.0f;
+        } else if (qstate == 2) {
+            float frac = qtotal > 0 ? MIN(1.0f, MAX(0.0f, (float)qdone / (float)qtotal)) : 0;
+            g_bg_bar.progressTintColor = amber;
+            g_bg_bar_label.text = [NSString stringWithFormat:@"%@ • Paused (low RAM)", displayName];
+            g_bg_bar_pct.text = qtotal > 0 ? [NSString stringWithFormat:@"%d%%", (int)(frac * 100.0f)] : @"";
+            g_bg_bar.progress = frac;
+        } else {
+            float frac = qtotal > 0 ? MIN(1.0f, MAX(0.0f, (float)qdone / (float)qtotal)) : 0;
+            g_bg_bar.progressTintColor = green;
+            g_bg_bar_label.text = qtotal > 0
+                ? [NSString stringWithFormat:@"%@ • %ld / %ld", displayName, qdone, qtotal]
+                : [NSString stringWithFormat:@"Scanning %@…", displayName];
+            g_bg_bar_pct.text = qtotal > 0 ? [NSString stringWithFormat:@"%d%%", (int)(frac * 100.0f)] : @"";
+            g_bg_bar.progress = frac;
+        }
     }
 }
 
 static void front_bg_bar_start(void) {
-    if (g_bg_bar_timer) return;
+    if (g_bg_bar_timer) { front_bg_bar_tick(); return; }
     front_bg_bar_tick();
     g_bg_bar_timer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { (void)t; front_bg_bar_tick(); }];
     [[NSRunLoop mainRunLoop] addTimer:g_bg_bar_timer forMode:NSRunLoopCommonModes];
+}
+
+void front_ios_bg_bar_refresh(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        long done = 0, total = 0; int phase = 0;
+        long qdone = 0, qtotal = 0; int qstate = 0;
+        int queue = sw_shader_queue_status(NULL, 0, NULL, 0, NULL, 0, &qdone, &qtotal, &qstate);
+        int playnow = dm_pso_playnow_progress(&done, &total, &phase);
+        if ((playnow || queue || qstate == 3 || qstate == 4) && !sw_game_is_suspended() && g_root && g_root.game && !g_root.game.hidden) {
+            front_bg_bar_start();
+        } else {
+            front_bg_bar_tick();
+        }
+    });
 }
 
 static void front_progress_trigger_play_now(void) {
@@ -1245,10 +1337,13 @@ void front_ios_return_to_menu(void) {
     g_audio_bg = 1;
     front_ios_audio_apply();
     guest_clock_freeze_for(1, 1);
+    { extern void dm_gfx_memtrim(void); dm_gfx_memtrim(); }
     dm_gfx_suspend(1);
     g_root.game.hidden = YES;
     g_root.pad.hidden = YES;
     g_root.fps.hidden = YES;
+    if (g_metrics) g_metrics.hidden = YES;
+    if (g_bg_bar_box) g_bg_bar_box.hidden = YES;
     UIApplication.sharedApplication.idleTimerDisabled = NO;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         save_sync_flush(5000);
@@ -1285,6 +1380,8 @@ void front_ios_resume_game(void) {
     dm_gamepad_active();
     dm_focus_set(1);
     dm_movie_active(1);
+    front_ios_metrics_refresh();
+    front_ios_bg_bar_refresh();
     UIApplication.sharedApplication.idleTimerDisabled = YES;
 }
 

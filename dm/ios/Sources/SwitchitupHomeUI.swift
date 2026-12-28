@@ -34,6 +34,7 @@ struct SwitchitupRootView: View {
     @StateObject private var amiibo = SwitchAmiiboStore()
     @StateObject private var controllers = SwitchControllerStore()
     @StateObject private var pad = SwitchitupPadNavigator()
+    @StateObject private var shaderQueue = SwitchShaderQueueMonitor()
 
     @State private var screen: SwitchScreen = .home
     @State private var focusedGameIdx: Int = 0
@@ -116,6 +117,22 @@ struct SwitchitupRootView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 bottomFooterBar
+            }
+            if shaderQueue.snap.isVisible && !hasModalOverlay {
+                VStack {
+                    Spacer()
+                    SwitchShaderProgressPill(snap: shaderQueue.snap) {
+                        if shaderQueue.snap.isActive {
+                            SwitchShaderQueue.cancel()
+                        } else {
+                            SwitchShaderQueue.dismiss()
+                        }
+                        shaderQueue.refresh()
+                    }
+                    .padding(.bottom, screen == .home ? 128 : 48)
+                }
+                .allowsHitTesting(true)
+                .transition(.opacity)
             }
             if let pkg = userPickerPkg {
                 SwitchUserSelectorOverlay(
@@ -250,6 +267,7 @@ struct SwitchitupRootView: View {
             controllers.startObserving()
             pad.start()
             refreshMemoryOnce()
+            shaderQueue.startPolling()
         }
         .onChange(of: themeMode) { _, newTheme in
             SwitchTheme.applyWindowTheme(newTheme)
@@ -258,6 +276,7 @@ struct SwitchitupRootView: View {
             // Zero-overhead guarantee: detach every observer & release cached icons when gameplay runs
             pad.stop()
             controllers.stopObserving()
+            shaderQueue.stop()
             SwitchIconCache.shared.clearAll()
         }
         .onReceive(pad.commands) { handlePadCommand($0) }
@@ -381,8 +400,12 @@ struct SwitchitupRootView: View {
         memAvailBytes = a
     }
 
-    private func gb(_ bytes: UInt64) -> String {
-        String(format: "%.2f GB", Double(bytes) / 1_073_741_824.0)
+    private func formatMem(_ bytes: UInt64) -> String {
+        let mb = Double(bytes) / 1_048_576.0
+        if mb >= 1024.0 {
+            return String(format: "%.2f GB", mb / 1024.0)
+        }
+        return String(format: "%.0f MB", mb)
     }
 
     // MARK: - Top Status Bar
@@ -402,7 +425,7 @@ struct SwitchitupRootView: View {
             // Live RAM pill (updated on screen transitions — zero background polling during play)
             HStack(spacing: 8) {
                 Circle().fill(SwitchTheme.mint).frame(width: 9, height: 9)
-                Text("RAM \(gb(memUsedBytes)) • Free \(gb(memAvailBytes))")
+                Text("App \(formatMem(memUsedBytes)) • Free \(formatMem(memAvailBytes))")
                     .font(.system(.footnote, design: .rounded).weight(.semibold))
                     .lineLimit(1)
             }
@@ -740,7 +763,7 @@ struct SwitchitupRootView: View {
             }
         case .prepareShaders:
             SwitchShaderQueue.start(pkg)
-            library.statusBanner = SwitchShaderQueue.statusText()
+            shaderQueue.startPolling()
         case .openAmiibo:
             screen = .amiibo
         case .removeFromLibrary:
@@ -760,9 +783,14 @@ struct SwitchitupRootView: View {
             }
             showConfirmDialog = true
         case .closeSoftware:
-            // A suspended game's threads are frozen, so an in-game exit request would never be handled.
-            // Flush saves and end the session directly; the next start opens the Home Menu with nothing suspended.
-            if isSuspended { sw_shutdown_app() } else { front_ios_quit() }
+            confirmTitle = "Close \(pkg.name)?"
+            confirmMessage = "Your saves and shader cache will be saved first. Because iPadOS cannot unload a running game's engine in-place, Switchitup will close cleanly — reopen it to start this or another game fresh."
+            confirmActionLabel = "Save & Close Switchitup"
+            confirmDestructive = true
+            confirmOnAccept = {
+                if isSuspended { sw_shutdown_app() } else { front_ios_quit() }
+            }
+            showConfirmDialog = true
         }
     }
 
@@ -1044,6 +1072,16 @@ struct SwitchitupRootView: View {
     private func requestPlayOrResume(_ pkg: SwitchGamePackage) {
         if activeSuspendedTitleID == pkg.titleID {
             launchOrResume(pkg)
+            return
+        }
+        if let activeID = activeSuspendedTitleID, activeID != pkg.titleID {
+            let activeName = library.games.first(where: { $0.titleID == activeID })?.name ?? activeID
+            confirmTitle = "Switch to \(pkg.name)?"
+            confirmMessage = "\(activeName) is currently suspended in memory. Save progress and close Switchitup so you can reopen it and launch \(pkg.name)?"
+            confirmActionLabel = "Save & Close Switchitup"
+            confirmDestructive = true
+            confirmOnAccept = { sw_shutdown_app() }
+            showConfirmDialog = true
             return
         }
         if pkg.isExternal {
