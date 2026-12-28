@@ -409,3 +409,17 @@ void sw_prepare_save_env_for_title(const char *title_id) {
 }
 
 void sw_set_selected_users(int primary_user_1based, int coop_user_1based) {
+    int p1 = (primary_user_1based >= 1 && primary_user_1based <= 8) ? primary_user_1based : 1;
+    char buf[16];
+    snprintf(buf, sizeof buf, "%d", p1);
+    setenv("DM_USER", buf, 1);
+    if (coop_user_1based >= 1 && coop_user_1based <= 8 && coop_user_1based != p1) {
+        char cbuf[32];
+        snprintf(cbuf, sizeof cbuf, "%d,%d", p1, coop_user_1based);
+        setenv("DM_COOP_USERS", cbuf, 1);
+        // Enable 2-player HID slots when launching with a co-op partner
+        setenv("DM_PLAYERS", "2", 1);
+    } else {
+        unsetenv("DM_COOP_USERS");
+    }
+}
