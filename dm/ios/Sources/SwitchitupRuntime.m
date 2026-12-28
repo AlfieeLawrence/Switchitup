@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 
 #include "SwitchitupRuntime.h"
+#include "SwitchitupCodeSigner.h"
 #include "front.h"
 #include "game_profile.h"
 #include "save_sync.h"
@@ -190,23 +191,33 @@ static void *open_game_dylib(NSString *localPkgDir, NSString *dataPkgDir, NSStri
     NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
 
-    // Always prefer the local container copy first (required for dlopen on iPadOS / FlekDeck / LiveContainer)
-    if (localPkgDir.length) {
-        NSString *localDylib = [localPkgDir stringByAppendingPathComponent:@"code/game.dylib"];
-        if ([fm fileExistsAtPath:localDylib]) [paths addObject:localDylib];
+    NSString *localDylib = localPkgDir.length ? [localPkgDir stringByAppendingPathComponent:@"code/game.dylib"] : nil;
+    BOOL localForceSigned = (localDylib && [fm fileExistsAtPath:localDylib]
+                             && sw_signer_is_signed_for_current_cert(localDylib.fileSystemRepresentation, titleId.UTF8String));
+
+    // If the user explicitly force-signed local code/game.dylib with their own certificate, try it first.
+    if (localForceSigned) [paths addObject:localDylib];
+
+    // Next, prefer Switchitup.app/Frameworks/swgame_<TitleID>.dylib — FlekDeck / LiveContainer / AltStore
+    // automatically signs everything inside Frameworks/ on install with no .p12 certificate needed!
+    NSString *fwDir = NSBundle.mainBundle.privateFrameworksPath;
+    if (fwDir.length && titleId.length) {
+        NSArray<NSString *> *fwCandidates = @[
+            [fwDir stringByAppendingPathComponent:[NSString stringWithFormat:@"swgame_%@.dylib", titleId.uppercaseString]],
+            [fwDir stringByAppendingPathComponent:[NSString stringWithFormat:@"swgame_%@.dylib", titleId]],
+            [fwDir stringByAppendingPathComponent:[NSString stringWithFormat:@"swgame_%@.dylib", titleId.lowercaseString]],
+            [fwDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.framework/%@", titleId, titleId]],
+        ];
+        for (NSString *c in fwCandidates) {
+            if ([fm fileExistsAtPath:c] && ![paths containsObject:c]) [paths addObject:c];
+        }
     }
+
+    if (!localForceSigned && localDylib && [fm fileExistsAtPath:localDylib]) [paths addObject:localDylib];
 
     if (dataPkgDir.length && ![dataPkgDir isEqualToString:localPkgDir]) {
         NSString *dataDylib = [dataPkgDir stringByAppendingPathComponent:@"code/game.dylib"];
         if ([fm fileExistsAtPath:dataDylib]) [paths addObject:dataDylib];
-    }
-
-    NSString *fwDir = NSBundle.mainBundle.privateFrameworksPath;
-    if (fwDir.length && titleId.length) {
-        NSString *fw1 = [fwDir stringByAppendingPathComponent:[NSString stringWithFormat:@"swgame_%@.dylib", titleId]];
-        NSString *fw2 = [fwDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.framework/%@", titleId, titleId]];
-        if ([fm fileExistsAtPath:fw1]) [paths addObject:fw1];
-        if ([fm fileExistsAtPath:fw2]) [paths addObject:fw2];
     }
 
     if (paths.count == 0) {
@@ -224,7 +235,7 @@ static void *open_game_dylib(NSString *localPkgDir, NSString *dataPkgDir, NSStri
         fprintf(stderr, "switchitup: dlopen(%s) failed: %s\n", p.fileSystemRepresentation, lastErr.UTF8String);
     }
 
-    set_err(err_out, err_cap, [NSString stringWithFormat:@"Could not load game code (%@). On stock iPadOS without FlekDeck/LiveContainer, sign the package dylib into Switchitup.app/Frameworks/.", lastErr]);
+    set_err(err_out, err_cap, [NSString stringWithFormat:@"Could not load game code (%@). In FlekDeck without a .p12 certificate, use 'Pack IPA with Game Code' in the Windows PC Panel (~2 s) and re-import Switchitup.ipa into FlekDeck so FlekDeck signs swgame_%@.dylib automatically (your RomFS, saves & cache stay untouched).", lastErr, titleId.uppercaseString]);
     return NULL;
 }
 
@@ -398,17 +409,3 @@ void sw_prepare_save_env_for_title(const char *title_id) {
 }
 
 void sw_set_selected_users(int primary_user_1based, int coop_user_1based) {
-    int p1 = (primary_user_1based >= 1 && primary_user_1based <= 8) ? primary_user_1based : 1;
-    char buf[16];
-    snprintf(buf, sizeof buf, "%d", p1);
-    setenv("DM_USER", buf, 1);
-    if (coop_user_1based >= 1 && coop_user_1based <= 8 && coop_user_1based != p1) {
-        char cbuf[32];
-        snprintf(cbuf, sizeof cbuf, "%d,%d", p1, coop_user_1based);
-        setenv("DM_COOP_USERS", cbuf, 1);
-        // Enable 2-player HID slots when launching with a co-op partner
-        setenv("DM_PLAYERS", "2", 1);
-    } else {
-        unsetenv("DM_COOP_USERS");
-    }
-}

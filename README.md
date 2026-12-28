@@ -97,10 +97,13 @@ On a game's first launch (when its pipeline cache is not yet ready), Switchitup 
 
 ---
 
-## In-App Force Sign (FlekDeck / LiveContainer JIT-less Mode)
+## Signing Game Code for FlekDeck / LiveContainer (JIT-less Mode)
 
-Because FlekDeck / LiveContainer re-signs `Switchitup.app` on install but not separate `code/game.dylib` binaries stored in `Documents/`, Switchitup includes native iOS `Security.framework` in-app code signing:
+FlekDeck / LiveContainer re-signs `Switchitup.app` and everything inside `Switchitup.app/Frameworks/` automatically on import, but does not re-sign separate `code/game.dylib` files stored in `Documents/`:
 
-1. Go to **Settings → Saves & Storage Location → Import Signing Certificate (.p12)…**, pick your own Apple signing `.p12` file, and enter its password (stored securely in the **iOS Keychain**; optional `.mobileprovision` also supported, and you can remove stored credentials at any time).
-2. Open any game's page and select **Force Sign Game Code** (or choose **Force Sign & Retry** directly from a launch error dialog).
-3. Switchitup atomically signs only the small local `code/game.dylib` (for external games, only the local copy in `Documents/ExternalCache/<TitleID>/` is signed — external drive files are never modified) and remembers the signed state so you only need to sign once per game update or certificate change.
+1. **Recommended — No Certificate Needed (FlekDeck Auto-Sign):**
+   - In the Windows PC Panel, click **Bundle Code into IPA (FlekDeck)** (or run `python3 scripts/bundle_game_code_ipa.py --ipa Switchitup.ipa --out Switchitup-with-games.ipa <TitleID>.swpkg`).
+   - In ~2 seconds (no rebuild), this embeds ONLY the small `code/game.dylib` into `Switchitup.app/Frameworks/swgame_<TitleID>.dylib`.
+   - Re-import the IPA into FlekDeck — FlekDeck signs `swgame_<TitleID>.dylib` automatically! Your large `romfs.img`, `msl/`, saves, and pipeline caches (on iPad or external USB/microSD drive) stay completely untouched.
+2. **Optional — In-App Force Sign (if you have your own `.p12` certificate):**
+   - Go to **Settings → Saves & Storage Location → Import Signing Certificate (.p12)…**, enter its password (stored securely in the **iOS Keychain**), and select **Force Sign Game Code** on any game's page (or **Force Sign & Retry** on a launch error).

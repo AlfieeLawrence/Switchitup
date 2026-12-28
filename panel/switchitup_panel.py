@@ -705,6 +705,42 @@ def run_copy_external_job(payload: dict) -> str:
     return start_job(f"Copy {folder} -> External Drive", work)
 
 
+def run_pack_code_ipa_job(payload: dict) -> str:
+    folders = payload.get("folders") or []
+    base_ipa_str = (payload.get("base_ipa") or "").strip()
+
+    def work(append) -> bool:
+        candidates = []
+        if base_ipa_str:
+            candidates.append(Path(base_ipa_str))
+        candidates += sorted(OUT_DIR.glob("Switchitup*.ipa"), key=lambda x: x.stat().st_mtime, reverse=True)
+        dl = Path.home() / "Downloads"
+        if dl.is_dir():
+            candidates += sorted(dl.glob("Switchitup*.ipa"), key=lambda x: x.stat().st_mtime, reverse=True)
+        base_ipa = next((c for c in candidates if c.is_file()), None)
+        if not base_ipa:
+            append("No Switchitup.ipa found in panel/output or Downloads. Build or place Switchitup.ipa first.")
+            return False
+        pkgs = [(PKG_DIR / f).resolve() for f in folders] if folders else [p for p in sorted(PKG_DIR.iterdir()) if p.is_dir() and (p / "code/game.dylib").is_file()]
+        pkgs = [p for p in pkgs if (p / "code/game.dylib").is_file()]
+        if not pkgs:
+            append("No converted .swpkg folders with code/game.dylib found.")
+            return False
+        out_ipa = OUT_DIR / f"{base_ipa.stem}-with-games.ipa"
+        append(f"Base IPA: {base_ipa}")
+        append(f"Embedding small code/game.dylib from {len(pkgs)} game(s) into Frameworks/ (no .p12 needed)...")
+        cmd = [sys.executable, str(REPO / "scripts/bundle_game_code_ipa.py"), "--ipa", str(base_ipa), "--out", str(out_ipa)] + [str(p) for p in pkgs]
+        rc = stream_proc(cmd, append)
+        if rc == 0:
+            append(f"Ready: {out_ipa}")
+            append("Import this IPA into FlekDeck — FlekDeck will automatically sign every game's swgame_<TitleID>.dylib! Your RomFS, shaders, saves, and caches stay untouched.")
+            return True
+        append(f"Packing failed (exit code {rc}).")
+        return False
+
+    return start_job("Pack IPA with Game Code (FlekDeck Auto-Sign)", work)
+
+
 def run_build_ipa_job(payload: dict) -> str:
     def work(append) -> bool:
         out_ipa = OUT_DIR / "Switchitup.ipa"
@@ -955,7 +991,7 @@ async function refreshPackages() {
   el.innerHTML = list.map(function(p) {
     return "<div class=\"pkg\"><div class=\"meta\"><h3>" + p.name + " <span style=\"font-size:12px;color:var(--muted);font-weight:500;\">(" + (p.kind === "update" ? "Update/DLC" : "Game") + " · v" + p.version + ")</span></h3>" +
       "<p>" + p.title_id + " · " + p.size_mb + " MB · " + (p.has_dylib ? "ARM64 dylib ready" : "Metadata / overlay") + " · " + p.folder + "</p></div>" +
-      "<div class=\"actions\"><button onclick=\"pushPkg('" + p.folder + "')\">Push &amp; Verify on iPad</button><button onclick=\"copyExternal('" + p.folder + "')\">Copy to External Drive…</button><button class=\"danger\" onclick=\"delPkg('" + p.folder + "')\">Delete</button></div></div>";
+      "<div class=\"actions\"><button onclick=\"pushPkg('" + p.folder + "')\">Push &amp; Verify on iPad</button><button onclick=\"copyExternal('" + p.folder + "')\">Copy to External Drive…</button><button onclick=\"packCodeIpa(['" + p.folder + "'])\">Bundle Code into IPA (FlekDeck)</button><button class=\"danger\" onclick=\"delPkg('" + p.folder + "')\">Delete</button></div></div>";
   }).join("");
 }
 function watchJob(jid) {
@@ -1001,6 +1037,7 @@ async function delPkg(folder) {
   if (!confirm("Delete converted package " + folder + " from PC?")) return;
   await api("/api/delete", { folder: folder }); refreshPackages();
 }
+async function packCodeIpa(folders) { const r = await api("/api/pack_code_ipa", { folders: folders || [] }); if (r.job_id) watchJob(r.job_id); else alert(r.error || "Pack failed"); }
 async function buildIpa() { const r = await api("/api/build_ipa", {}); if (r.job_id) watchJob(r.job_id); }
 async function openFolder(which) { await api("/api/open", { which: which }); }
 refreshSetup(); refreshCached(); refreshDevices().then(refreshContainers); refreshPackages();
@@ -1066,6 +1103,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json({"job_id": run_push_job(payload)})
             elif self.path == "/api/copy_external":
                 self._json({"job_id": run_copy_external_job(payload)})
+            elif self.path == "/api/pack_code_ipa":
+                self._json({"job_id": run_pack_code_ipa_job(payload)})
             elif self.path == "/api/build_ipa":
                 self._json({"job_id": run_build_ipa_job(payload)})
             elif self.path == "/api/delete":

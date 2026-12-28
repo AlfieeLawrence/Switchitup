@@ -842,18 +842,26 @@ struct SwitchitupRootView: View {
 
         case .forceSign:
             let dylibPath = pkg.directoryURL.appendingPathComponent("code/game.dylib").path
+            let fwBundled: Bool = {
+                guard let fw = Bundle.main.privateFrameworksURL else { return false }
+                let fm = FileManager.default
+                return fm.fileExists(atPath: fw.appendingPathComponent("swgame_\(pkg.titleID.uppercased()).dylib").path)
+                    || fm.fileExists(atPath: fw.appendingPathComponent("swgame_\(pkg.titleID).dylib").path)
+            }()
             let alreadySigned = sw_signer_is_signed_for_current_cert(dylibPath, pkg.titleID)
             let _ = signerRefreshTick
             Button { triggerGameDetailAction(action, pkg: pkg) } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: alreadySigned ? "checkmark.seal.fill" : "signature")
-                        .foregroundStyle(alreadySigned ? SwitchTheme.mint : SwitchTheme.cyanDeep)
+                    Image(systemName: (fwBundled || alreadySigned) ? "checkmark.seal.fill" : "signature")
+                        .foregroundStyle((fwBundled || alreadySigned) ? SwitchTheme.mint : SwitchTheme.cyanDeep)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(alreadySigned ? "Force Sign Game Code (Signed ✓)" : "Force Sign Game Code (FlekDeck / JIT-less)")
+                        Text(fwBundled ? "Game Code: Bundled in App (FlekDeck Auto-Signed ✓)" : (alreadySigned ? "Force Sign Game Code (Signed ✓)" : "Force Sign Game Code (Optional .p12)"))
                             .font(.subheadline.weight(.semibold)).foregroundStyle(SwitchTheme.ink)
-                        Text(sw_signer_has_certificate()
-                             ? (alreadySigned ? "Signed with your current certificate. Press A to re-sign." : "Signs the small local game.dylib with your Keychain certificate.")
-                             : "Import your .p12 certificate first to sign game code in-app.")
+                        Text(fwBundled
+                             ? "Signed automatically by FlekDeck inside Switchitup.app/Frameworks — ready to play with no .p12."
+                             : (sw_signer_has_certificate()
+                                ? (alreadySigned ? "Signed with your Keychain certificate. Press A to re-sign." : "Signs the small local game.dylib with your Keychain certificate.")
+                                : "No .p12? Use 'Pack IPA with Game Code' in the Windows PC Panel (~2 s) so FlekDeck signs it automatically."))
                             .font(.caption).foregroundStyle(SwitchTheme.muted)
                     }
                     Spacer()
