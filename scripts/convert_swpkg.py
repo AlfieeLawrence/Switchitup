@@ -35,6 +35,7 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+SPLIT_STAGING: list[Path] = []
 SCRIPTS = REPO / "scripts"
 LINUX_HOST = REPO / "dm/tools/linux_host"
 sys.path.insert(0, str(SCRIPTS))
@@ -161,8 +162,105 @@ def folder_packages(folder: Path) -> list[Path]:
     return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in GAME_SUFFIXES)
 
 
+def dump_root(inp: Path) -> Path | None:
+    """The extracted dump folder for inp, or None. Accepts the dump itself, or base/, updates/<version>/,
+    game_switch1/ or game_switch2/ inside it."""
+    import pack_dump
+    if not inp.is_dir():
+        return None
+    if pack_dump.is_dump(inp):
+        return inp
+    parent = inp.parent
+    if inp.name in ("base", "game_switch1", "game_switch2") and pack_dump.is_dump(parent):
+        return parent
+    if parent.name == "updates" and pack_dump.is_dump(parent.parent):
+        return parent.parent
+    return None
+
+
+def dump_info(dump: Path, want_update: bool) -> dict:
+    import pack_dump
+    try:
+        app, vers, dlc = pack_dump.scan(dump)
+    except pack_dump.Error as e:
+        raise ConvertError(str(e)) from e
+    versions = sorted(vers)
+    newest = versions[-1] if versions else 0
+    update_only = pack_dump.base_of(dump) is None and bool(versions)
+    is_update = want_update or update_only
+    return {
+        "kind": "dump",
+        "title_id": f"{app:016X}",
+        "versions": [f"v{v}" for v in versions],
+        "newest": f"v{newest}" if versions else "v0",
+        "update_only": update_only,
+        "dlc": [f"{d:016X}" for d in dlc],
+        "is_update": is_update,
+        "package": f"v{newest}" if (is_update and versions) else None,
+        "pipeline_input": str(dump),
+        "selected": str(dump),
+        "needs_keys": False,
+    }
+
+
+def split_parts(inp: Path) -> tuple[Path, list[Path]] | None:
+    """A FAT32 split package: a folder named *.nsp / *.xci / *.nsz / *.xcz / *.nup holding 00, 01, ...
+    or a file named *.nsp.00 with its following parts beside it. Returns (joined name, parts)."""
+    suffixes = {".nsp", ".xci", ".nsz", ".xcz", ".nup"}
+    if inp.is_dir() and inp.suffix.lower() in suffixes:
+        parts = sorted((p for p in inp.iterdir() if p.is_file() and p.name.isdigit()), key=lambda p: int(p.name))
+        if parts and parts[0].name in ("00", "0"):
+            return inp, parts
+    if inp.is_file():
+        m = re.fullmatch(r"(.+\.(?:nsp|xci|nsz|xcz|nup))\.(\d+)", inp.name, re.I)
+        if m and int(m.group(2)) == 0:
+            stem = m.group(1)
+            parts = []
+            for p in inp.parent.iterdir():
+                mm = re.fullmatch(re.escape(stem) + r"\.(\d+)", p.name, re.I)
+                if p.is_file() and mm:
+                    parts.append((int(mm.group(1)), p))
+            parts = [p for _, p in sorted(parts)]
+            if parts:
+                return inp.parent / stem, parts
+    if inp.is_file() and inp.name.isdigit() and inp.parent.suffix.lower() in suffixes:
+        return split_parts(inp.parent)
+    if inp.is_dir():
+        # The folder holding the parts, when the user picked the folder rather than the first part.
+        for child in sorted(inp.iterdir()):
+            if child.is_dir() and child.suffix.lower() in suffixes:
+                got = split_parts(child)
+                if got:
+                    return got
+    return None
+
+
+def join_split(name: Path, parts: list[Path]) -> Path:
+    staging = Path(tempfile.mkdtemp(prefix="switchitup_split_"))
+    dest = staging / name.name
+    with dest.open("wb") as out:
+        for part in parts:
+            with part.open("rb") as src:
+                shutil.copyfileobj(src, out, 8 * 1024 * 1024)
+    say(f"joined {len(parts)} split parts into {dest.name}")
+    return dest
+
+
 def identify(inp: Path, keys_arg: str, want_update: bool) -> dict:
     """Describe the selection: kind, title ID, whether it is an update, pipeline input."""
+    split = split_parts(inp)
+    if split:
+        joined = join_split(*split)
+        SPLIT_STAGING.append(joined.parent)
+        info = identify(joined, keys_arg, want_update)
+        info["split_staging"] = str(joined.parent)
+        info["selected"] = str(inp)
+        return info
+
+    dump = dump_root(inp)
+    if dump is not None and not is_build_dir(inp):
+        return dump_info(dump, want_update)
+
     if is_build_dir(inp):
         import pack_swpkg
         info = pack_swpkg.inspect_build_dir(inp)
@@ -552,6 +650,9 @@ def main() -> int:
     except ConvertError as e:
         say(f"ERROR: {e}")
         return 1
+    finally:
+        for staging in SPLIT_STAGING:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -81,7 +81,7 @@ struct SwitchitupRootView: View {
 
     private var anyFolderPickerOpen: Bool {
         pickingPackageFolder || pickingExternalPackageFolder || pickingReconnectFolder || pickingMoveDestination
-            || pickingP12File || pickingProvisionFile
+            || pickingP12File || pickingProvisionFile || pickingSavesFolder || pickingMoveSavesFolder || pickingAmiiboBin
     }
 
     private var hasModalOverlay: Bool {
@@ -267,16 +267,19 @@ struct SwitchitupRootView: View {
         }
         .onChange(of: anyFolderPickerOpen) { _, open in
             if open {
-                SwitchImportBrowser.showCancel {
+                SwitchImportBrowser.watchBack {
                     pickingPackageFolder = false
                     pickingExternalPackageFolder = false
                     pickingReconnectFolder = false
                     pickingMoveDestination = false
                     pickingP12File = false
                     pickingProvisionFile = false
+                    pickingSavesFolder = false
+                    pickingMoveSavesFolder = false
+                    pickingAmiiboBin = false
                 }
             } else {
-                SwitchImportBrowser.hideCancel()
+                SwitchImportBrowser.stopWatching()
             }
         }
         .fileImporter(isPresented: $pickingPackageFolder, allowedContentTypes: [.folder], allowsMultipleSelection: false) { res in
@@ -449,6 +452,17 @@ struct SwitchitupRootView: View {
                             .padding(.horizontal, 10).padding(.vertical, 4)
                             .background(SwitchTheme.cyan.opacity(0.15), in: Capsule())
                             .overlay(Capsule().stroke(SwitchTheme.cyan, lineWidth: 1))
+                        Button {
+                            closeSuspendedGame(g)
+                        } label: {
+                            Text("Close Game")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(SwitchTheme.coral)
+                                .padding(.horizontal, 12).padding(.vertical, 5)
+                                .background(SwitchTheme.coral.opacity(0.10), in: Capsule())
+                                .overlay(Capsule().stroke(SwitchTheme.coral.opacity(0.55), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
                     }
                 } else {
                     Text("Import Game or Update Package (.swpkg / .swupd)")
@@ -627,6 +641,16 @@ struct SwitchitupRootView: View {
         case closeSoftware
     }
 
+    private func closeSuspendedGame(_ pkg: SwitchGamePackage) {
+        guard activeSuspendedTitleID == pkg.titleID else { return }
+        confirmTitle = "Close \(pkg.name)?"
+        confirmMessage = "Closes the suspended game and keeps its saves. Switchitup then closes, because a game cannot be unloaded while the app stays open. Open Switchitup again to return to the Home Menu."
+        confirmActionLabel = "Close Game"
+        confirmDestructive = true
+        confirmOnAccept = { sw_shutdown_app() }
+        showConfirmDialog = true
+    }
+
     private func gameDetailActions(for pkg: SwitchGamePackage) -> [GameDetailAction] {
         let isSuspended = (activeSuspendedTitleID == pkg.titleID)
         var list: [GameDetailAction] = [.playOrResume]
@@ -713,17 +737,6 @@ struct SwitchitupRootView: View {
         case .prepareShaders:
             SwitchShaderQueue.start(pkg)
             library.statusBanner = SwitchShaderQueue.statusText()
-        case .prepareShaders:
-            Button { triggerGameDetailAction(action, pkg: pkg) } label: {
-                Label("Prepare Shaders in Background", systemImage: "square.stack.3d.up")
-                    .font(.system(.callout, design: .rounded).weight(.semibold))
-                    .foregroundStyle(SwitchTheme.ink)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 13)
-                    .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(focused ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focused ? 3 : 1))
-            }
-            .buttonStyle(.plain)
         case .openAmiibo:
             screen = .amiibo
         case .removeFromLibrary:
@@ -743,7 +756,9 @@ struct SwitchitupRootView: View {
             }
             showConfirmDialog = true
         case .closeSoftware:
-            front_ios_quit()
+            // A suspended game's threads are frozen, so an in-game exit request would never be handled.
+            // Flush saves and end the session directly; the next start opens the Home Menu with nothing suspended.
+            if isSuspended { sw_shutdown_app() } else { front_ios_quit() }
         }
     }
 
@@ -973,6 +988,18 @@ struct SwitchitupRootView: View {
             }
             .buttonStyle(.plain)
 
+        case .prepareShaders:
+            Button { triggerGameDetailAction(action, pkg: pkg) } label: {
+                Label("Prepare Shaders in Background", systemImage: "square.stack.3d.up")
+                    .font(.system(.callout, design: .rounded).weight(.semibold))
+                    .foregroundStyle(SwitchTheme.ink)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(focused ? SwitchTheme.cyan : SwitchTheme.border, lineWidth: focused ? 3 : 1))
+            }
+            .buttonStyle(.plain)
+
         case .removeFromLibrary:
             Button { triggerGameDetailAction(action, pkg: pkg) } label: {
                 Label(
@@ -990,7 +1017,7 @@ struct SwitchitupRootView: View {
 
         case .closeSoftware:
             Button { triggerGameDetailAction(action, pkg: pkg) } label: {
-                Text("Close Software (Flush Saves & Exit)")
+                Text("Close Game (Keeps Saves)")
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(SwitchTheme.coral)
                     .frame(maxWidth: .infinity)
@@ -1497,8 +1524,11 @@ struct SwitchitupRootView: View {
                 pickingMoveDestination = false
                 pickingP12File = false
                 pickingProvisionFile = false
+                pickingSavesFolder = false
+                pickingMoveSavesFolder = false
+                pickingAmiiboBin = false
                 SwitchImportBrowser.dismissPresentedPicker()
-                SwitchImportBrowser.hideCancel()
+                SwitchImportBrowser.stopWatching()
             }
             return
         }

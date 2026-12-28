@@ -321,7 +321,7 @@ def browse_path(mode: str = "file") -> str:
             "Add-Type -AssemblyName System.Windows.Forms; "
             "$d = New-Object System.Windows.Forms.OpenFileDialog; "
             "$d.Title = 'Select Switch game or update file'; "
-            "$d.Filter = 'Switch Games (*.nup;*.xci;*.nsp;*.nca)|*.nup;*.xci;*.nsp;*.nca|All Files (*.*)|*.*'; "
+            "$d.Filter = 'Switch Games (*.nup;*.xci;*.nsp;*.nca;*.nsz;*.xcz;*.00)|*.nup;*.xci;*.nsp;*.nca;*.nsz;*.xcz;*.00|All Files (*.*)|*.*'; "
             "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }"
         )
     rc, out, _ = run_cmd(["powershell", "-NoProfile", "-STA", "-Command", ps], timeout=120)
@@ -1089,7 +1089,7 @@ HTML = """<!doctype html>
 <main>
   <section class="card">
     <h2>1. Convert Game or Update <span style="font-size:12px;color:var(--muted);font-weight:500;">Reuses WSL2 caches automatically</span></h2>
-    <p class="sub">Browse for an original Switch game or update (.nup / .xci / .nsp) or a folder. It is extracted, its code rewritten and its shaders prepared, then saved as a .swpkg (or .swupd for an update). A cached WSL2 build of the same version is reused. Title ID and name fill in automatically.</p>
+    <p class="sub">Browse for an original Switch game or update (.nup / .nsp / .nsz / .xci / .xcz, a split package, or an extracted dump folder with base/exefs and base/romfs) or a folder. It is extracted, its code rewritten and its shaders prepared, then saved as a .swpkg (or .swupd for an update). A cached WSL2 build of the same version is reused. Title ID and name fill in automatically.</p>
     <div class="row">
       <div>
         <label>Quick-Pick Cached WSL2 Build (fastest — no rebuild)</label>

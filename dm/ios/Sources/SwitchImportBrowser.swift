@@ -1,92 +1,83 @@
-// SwitchImportBrowser.swift: a Cancel control that stays above the system folder picker
-// used to import a .swpkg / .swupd, plus dismissal of that picker.
-// The system browser can be moved through with a controller, but it has no controller
-// Back action of its own, so Switchitup closes it on B and shows this Cancel button.
+// SwitchImportBrowser.swift: controller Back for the system file browser used to import a .swpkg / .swupd.
+// The browser is a system document picker. It can be moved through with a controller, but it has no
+// controller Back action, and while it is presented the Home Menu's own controller handlers may not run
+// (the presenting SwiftUI view can disappear, which stops the menu navigator). So this watcher polls the
+// controller state itself and treats B exactly like tapping the picker's close button.
 import UIKit
 
 enum SwitchImportBrowser {
-    private static var overlay: SwitchImportPassWindow?
+    private static var timer: Timer?
     private static var onCancel: (() -> Void)?
+    private static var backWasDown = false
+    private static var openedAt: TimeInterval = 0
 
-    static func showCancel(onCancel: @escaping () -> Void) {
+    static func watchBack(onCancel: @escaping () -> Void) {
         self.onCancel = onCancel
-        guard overlay == nil else {
-            overlay?.isHidden = false
-            return
-        }
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return }
-        let window = SwitchImportPassWindow(windowScene: scene)
-        window.windowLevel = .alert + 1
-        window.backgroundColor = .clear
-        let host = SwitchImportCancelController()
-        host.onCancel = { SwitchImportBrowser.cancel() }
-        window.rootViewController = host
-        window.isHidden = false
-        overlay = window
+        openedAt = ProcessInfo.processInfo.systemUptime
+        // Ignore a B that is already held when the browser opens.
+        backWasDown = (sw_ui_pad_state(nil, nil) & (1 << 1)) != 0
+        guard timer == nil else { return }
+        let t = Timer(timeInterval: 0.05, repeats: true) { _ in poll() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
-    static func hideCancel() {
-        overlay?.isHidden = true
-        overlay = nil
+    static func stopWatching() {
+        timer?.invalidate()
+        timer = nil
         onCancel = nil
+    }
+
+    private static func poll() {
+        guard pickerIsPresented() else { return }
+        let down = (sw_ui_pad_state(nil, nil) & (1 << 1)) != 0
+        if down && !backWasDown {
+            backWasDown = true
+            cancel()
+            return
+        }
+        backWasDown = down
     }
 
     static func cancel() {
         let done = onCancel
         dismissPresentedPicker()
-        hideCancel()
+        stopWatching()
         done?()
     }
 
-    static func dismissPresentedPicker() {
+    private static func isPicker(_ vc: UIViewController) -> Bool {
+        if vc is UIDocumentPickerViewController { return true }
+        let name = String(describing: type(of: vc))
+        return name.contains("DocumentPicker") || name.contains("DocumentBrowser")
+    }
+
+    private static func presentedPicker() -> UIViewController? {
         for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
-            for window in scene.windows where window !== overlay {
+            for window in scene.windows {
                 var vc = window.rootViewController
+                var top: UIViewController?
                 while let presented = vc?.presentedViewController {
-                    if presented is UIDocumentPickerViewController {
-                        presented.dismiss(animated: true)
-                        return
-                    }
+                    if isPicker(presented) { return presented }
+                    top = presented
                     vc = presented
                 }
+                // SwiftUI can present the browser inside a wrapper whose class name is not public.
+                if let top, openedAt > 0, top.presentingViewController != nil { return top }
             }
         }
-    }
-}
-
-private final class SwitchImportPassWindow: UIWindow {
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        let hit = super.hitTest(point, with: event)
-        if hit == nil || hit == rootViewController?.view { return nil }
-        return hit
-    }
-}
-
-private final class SwitchImportCancelController: UIViewController {
-    var onCancel: (() -> Void)?
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .clear
-        let button = UIButton(type: .system)
-        button.setTitle("Cancel (B)", for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 20, weight: .bold)
-        button.setTitleColor(.white, for: .normal)
-        button.backgroundColor = UIColor(white: 0.12, alpha: 0.92)
-        button.layer.cornerRadius = 18
-        button.layer.borderWidth = 2
-        button.layer.borderColor = UIColor.white.withAlphaComponent(0.85).cgColor
-        button.contentEdgeInsets = UIEdgeInsets(top: 10, left: 22, bottom: 10, right: 22)
-        button.addTarget(self, action: #selector(tapped), for: .touchUpInside)
-        button.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(button)
-        NSLayoutConstraint.activate([
-            button.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            button.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -18),
-            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
-        ])
+        return nil
     }
 
-    @objc private func tapped() { onCancel?() }
+    private static func pickerIsPresented() -> Bool { presentedPicker() != nil }
+
+    static func dismissPresentedPicker() {
+        guard let picker = presentedPicker() else { return }
+        // Dismiss from the presenter, the same way the picker's own close button ends it.
+        if let presenter = picker.presentingViewController {
+            presenter.dismiss(animated: true)
+        } else {
+            picker.dismiss(animated: true)
+        }
+    }
 }
