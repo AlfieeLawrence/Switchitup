@@ -13883,6 +13883,7 @@ static _Atomic int g_warm_ready;
 static uint64_t g_warm_t0;
 static _Atomic int g_warm_running;   // Background warm-up has not finished yet (the loading screen on entering a run waits a little longer based on this, see mtl_warm_wait)
 static _Atomic int g_warm_bg;   // the prewarm runs beside the game (no prepare step: no window, or DM_PSO_PREPARE=0), not before its first frame
+static int warm_budget_exceeded(void);
 static _Atomic int g_prep_skip_to_bg;   // player chose "Play Now" on the first-launch preparation screen: start game immediately and finish cache gently in background
 static _Atomic int g_pre_bg_throttle;   // 1 while prebuild is running alongside gameplay: cap to 1 QOS_CLASS_BACKGROUND worker with pacing & memory-pressure guard
 void dm_pso_prepare_defer_to_bg(void) {
