@@ -542,6 +542,7 @@ def run_convert_job(payload: dict) -> str:
             rc = stream_proc(cmd, append)
             if rc == 0:
                 append("Conversion complete! Your package is ready to push to iPad.")
+                append("Saved in: " + str(PKG_DIR))
                 return True
             append(f"Conversion failed (exit code {rc}).")
             return False
@@ -574,6 +575,7 @@ def run_convert_job(payload: dict) -> str:
         rc = stream_proc(cmd, append)
         if rc == 0:
             append("Conversion complete! Your package is ready to push to iPad.")
+            append("Saved in: " + str(PKG_DIR))
             return True
         append(f"Conversion failed (exit code {rc}).")
         return False
@@ -689,8 +691,16 @@ def run_push_job(payload: dict) -> str:
         if src.is_file():
             src = src.parent
         src = src.resolve()
-        if not src.is_dir() or not ((src / "manifest.json").is_file() or (src / "update_manifest.json").is_file() or src.suffix in (".swpkg", ".swupd")):
+        found = None
+        for cand in [src, *src.parents]:
+            if cand.is_dir() and ((cand / "manifest.json").is_file() or (cand / "update_manifest.json").is_file() or cand.suffix.lower() in (".swpkg", ".swupd")):
+                found = cand
+                break
+            if cand.parent == cand:
+                break
+        if found is None:
             raise ValueError("That selection is not a converted .swpkg or .swupd package.")
+        src = found
     else:
         src = (PKG_DIR / folder).resolve()
         if not src.is_dir() or src.parent != PKG_DIR.resolve():
