@@ -1301,7 +1301,9 @@ int sw_consume_pending_autolaunch_title_id(char *out, size_t cap) {
     NSString *tid = [lines[0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     double ts = [lines[1] doubleValue];
     double age = [NSDate date].timeIntervalSince1970 - ts;
-    if (!tid.length || age < -5.0 || age > 25.0) return 0;
+    // Shutdown can spend up to ~10 s writing the pipeline archive, and FlekDeck's cold relaunch adds more,
+    // so allow two minutes. The marker is deleted on the first read either way.
+    if (!tid.length || age < -5.0 || age > 120.0) return 0;
     if (out && cap) strlcpy(out, tid.UTF8String, cap);
     return 1;
 }
@@ -1334,23 +1336,18 @@ static NSURL *sw_flekdeck_relaunch_url(NSString **outBundleName, NSString **outC
         (NSBundle *(*)(id, SEL, NSString *, bool *))[lcShared methodForSelector:findBundleSel];
     if (!findBundleFn(lcShared, findBundleSel, bundleName, &isShared)) return nil;
 
+    // FlekDeck identifies the running guest's container as the last component of HOME
+    // (TweakLoader/UIKit+GuestHooks.m: getenv("HOME").lastPathComponent), for private, shared and
+    // bookmarked containers alike. Always pass it: without container-folder-name, FlekDeck falls back
+    // to the app's default container, which may not be the one this session is using.
+    // If the container cannot be identified, do not relaunch rather than open a different container.
     NSString *containerName = nil;
     const char *homeEnv = getenv("HOME");
     if (homeEnv && homeEnv[0]) {
-        NSString *homePath = @(homeEnv);
-        if ([[homePath stringByDeletingLastPathComponent].lastPathComponent isEqualToString:@"Application"]) {
-            containerName = homePath.lastPathComponent;
-        }
+        NSString *homePath = [@(homeEnv) stringByStandardizingPath];
+        containerName = homePath.lastPathComponent;
     }
-    if (!containerName.length) {
-        SEL guestInfoSel = NSSelectorFromString(@"guestAppInfo");
-        if ([NSUserDefaults respondsToSelector:guestInfoSel]) {
-            NSDictionary *(*guestInfoFn)(id, SEL) = (NSDictionary *(*)(id, SEL))[NSUserDefaults methodForSelector:guestInfoSel];
-            NSDictionary *info = guestInfoFn(NSUserDefaults.class, guestInfoSel);
-            id uuid = info[@"LCDataUUID"];
-            if ([uuid isKindOfClass:NSString.class] && [uuid length] > 0) containerName = uuid;
-        }
-    }
+    if (!containerName.length || [containerName isEqualToString:@"/"]) return nil;
 
     NSString *scheme = @"flekdeck";
     SEL schemeSel = NSSelectorFromString(@"lcAppUrlScheme");
@@ -1412,11 +1409,16 @@ static void sw_relaunch_then_exit(void *arg) {
         LOG("front end: FlekDeck relaunch requested (%s) -> %d", url.absoluteString.UTF8String, (int)launched);
         dispatch_semaphore_signal(sem);
     });
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500ull * NSEC_PER_MSEC)));
+    // Wait until the main-queue request has actually been issued. A short wait could _exit before
+    // FlekDeck asked SpringBoard to reopen it.
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15ull * NSEC_PER_SEC))))
+        LOG("front end: FlekDeck relaunch request did not run on the main queue within 15 s");
     if (launched) {
-        // Give LSApplicationWorkspace's async completionHandler time to cold-relaunch FlekDeck and SIGKILL us.
-        for (int i = 0; i < 60; i++) usleep(50 * 1000);
-        LOG("front end: FlekDeck relaunch timed out waiting for SpringBoard; exiting cleanly");
+        // FlekDeck kills this process from the completion handler of openApplicationWithBundleIdentifier:
+        // (LCSharedUtils.m launchToGuestAppWithClassicMode:). That callback can lag when SpringBoard is busy,
+        // so keep the pending auto-launch marker and wait up to 20 s for SIGKILL before giving up.
+        for (int i = 0; i < 400; i++) usleep(50 * 1000);
+        LOG("front end: FlekDeck relaunch did not end this process within 20 s; exiting cleanly");
     }
     sw_set_pending_autolaunch_title_id(NULL);
 }
