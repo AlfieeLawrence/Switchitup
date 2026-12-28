@@ -1163,6 +1163,8 @@ struct SwitchitupRootView: View {
             onAddExternalPackage: { pickingExternalPackageFolder = true },
             onChooseSavesFolder: { pickingSavesFolder = true },
             onMoveSavesFolder: { pickingMoveSavesFolder = true },
+            isAppFrameworksWritable: library.isAppFrameworksWritable,
+            gamesNeedingBundleStageCount: library.gamesNeedingBundleStageCount,
             onStageAllForFlekDeck: {
                 let res = library.stageAllGameCodeIntoAppBundle()
                 signerRefreshTick += 1
@@ -1595,6 +1597,8 @@ private struct SwitchSettingsPane: View {
     let onAddExternalPackage: () -> Void
     let onChooseSavesFolder: () -> Void
     let onMoveSavesFolder: () -> Void
+    let isAppFrameworksWritable: Bool
+    let gamesNeedingBundleStageCount: Int
     let onStageAllForFlekDeck: () -> Void
     let onRefreshAllSignedGames: () -> Void
     let onImportP12: () -> Void
@@ -2460,9 +2464,9 @@ private struct SwitchSettingsPane: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 let _ = signerRefreshTick
-                let missingCount = library.gamesNeedingBundleStageCount
+                let missingCount = gamesNeedingBundleStageCount
                 Text("FlekDeck / LiveContainer Signing (No Certificate Needed)").font(.headline)
-                Text(library.isAppFrameworksWritable
+                Text(isAppFrameworksWritable
                      ? (missingCount == 0
                         ? "All installed games' small code files are staged in Switchitup.app/Frameworks. Force Sign Switchitup in FlekDeck to sign Switchitup and all games together."
                         : "\(missingCount) installed game(s) need staging in Switchitup.app/Frameworks (e.g. after an app update or new game). Press below, then Force Sign Switchitup in FlekDeck.")
@@ -2475,7 +2479,7 @@ private struct SwitchSettingsPane: View {
 
             Button(action: onStageAllForFlekDeck) {
                 HStack {
-                    let missingCount = library.gamesNeedingBundleStageCount
+                    let missingCount = gamesNeedingBundleStageCount
                     Label(missingCount > 0
                           ? "Restore / Stage All Game Code for FlekDeck (\(missingCount) pending)"
                           : "Re-Stage All Installed Games for FlekDeck Force Sign",

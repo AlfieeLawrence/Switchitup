@@ -1604,3 +1604,61 @@ final class SwitchControllerStore: ObservableObject {
         observers.append(nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in self?.refresh() })
         observers.append(nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in self?.refresh() })
     }
+
+    func stopObserving() {
+        let nc = NotificationCenter.default
+        for o in observers { nc.removeObserver(o) }
+        observers.removeAll()
+    }
+
+    func toggleSplit() {
+        let next = !isSplit
+        sw_joycon_split_mode_set(next ? 1 : 0)
+        refresh()
+    }
+
+    func refresh() {
+        pairState = Int(sw_joycon_pair_state())
+        isSplit = sw_joycon_split_mode_get() != 0
+        var out: [SwitchPadSlot] = []
+        let pads = GCController.controllers()
+
+        if pairState == 2 && isSplit, let combined = pads.first(where: { ($0.productCategory).contains("Joy-Con") }) {
+            let bat = combined.battery.map { Int($0.batteryLevel * 100) }
+            out.append(SwitchPadSlot(id: 0, playerNumber: 1, name: "Joy-Con (L) Sideways", style: .joyConL, connected: true, batteryPct: bat, detail: "Software Split • Left Stick + D-Pad"))
+            out.append(SwitchPadSlot(id: 1, playerNumber: 2, name: "Joy-Con (R) Sideways", style: .joyConR, connected: true, batteryPct: bat, detail: "Software Split • Right Stick + ABXY"))
+        } else {
+            for (idx, c) in pads.prefix(4).enumerated() {
+                let style = classify(c)
+                let bat = c.battery.map { Int($0.batteryLevel * 100) }
+                let detail: String
+                switch style {
+                case .joyConL, .joyConR: detail = isSplit ? "Sideways • SL/SR Active" : "Paired Dual Joy-Con"
+                case .joyConPair: detail = "Dual Joy-Con Pair"
+                case .xbox: detail = "Bluetooth • Rumble Ready"
+                case .playstation: detail = "Bluetooth • Motion & Rumble"
+                case .pro: detail = "Nintendo Pro Controller"
+                case .generic: detail = "Extended Gamepad"
+                }
+                out.append(SwitchPadSlot(id: idx, playerNumber: idx + 1, name: c.vendorName ?? c.productCategory, style: style, connected: true, batteryPct: bat, detail: detail))
+            }
+        }
+        while out.count < 4 {
+            let p = out.count + 1
+            out.append(SwitchPadSlot(id: out.count, playerNumber: p, name: p == 4 ? "Touch / Virtual Gamepad" : "Empty Slot", style: .generic, connected: false, batteryPct: nil, detail: p == 4 ? "Auto-hides when pad active" : "Hold Sync to pair"))
+        }
+        slots = out
+    }
+
+    private func classify(_ c: GCController) -> SwitchPadStyle {
+        let cat = c.productCategory.lowercased()
+        let ven = (c.vendorName ?? "").lowercased()
+        if cat.contains("joy-con (l/r)") || (cat.contains("joy-con") && c.extendedGamepad != nil) { return .joyConPair }
+        if cat.contains("joy-con (l)") { return .joyConL }
+        if cat.contains("joy-con (r)") { return .joyConR }
+        if cat.contains("xbox") || ven.contains("xbox") || ven.contains("microsoft") { return .xbox }
+        if cat.contains("dualsense") || cat.contains("dualshock") || ven.contains("sony") || ven.contains("playstation") { return .playstation }
+        if cat.contains("pro controller") || ven.contains("nintendo") { return .pro }
+        return .generic
+    }
+}
