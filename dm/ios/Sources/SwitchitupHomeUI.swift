@@ -49,8 +49,7 @@ struct SwitchitupRootView: View {
     @State private var memUsedBytes: UInt64 = 0
     @State private var memAvailBytes: UInt64 = 0
     @State private var showImportChoice = false
-    @State private var pickingPackageFolder = false
-    @State private var pickingExternalPackageFolder = false
+    @State private var packagePicker = SwitchPackagePickerState()
     @State private var reconnectTargetTitleID: String? = nil
     @State private var pickingReconnectFolder = false
     @State private var moveTargetPkg: SwitchGamePackage? = nil
@@ -90,9 +89,21 @@ struct SwitchitupRootView: View {
     @State private var kbdOnDone: ((String) -> Void)? = nil
     @State private var showMenuKeyboard: Bool = false
 
+    private var pickingPackageFolder: Bool {
+        packagePicker.isPresented && packagePicker.request?.purpose == .importToIPad
+    }
+
+    private var pickingExternalPackageFolder: Bool {
+        packagePicker.isPresented && packagePicker.request?.purpose == .external
+    }
+
+    private var otherFolderPickerOpen: Bool {
+        pickingReconnectFolder || pickingMoveDestination || pickingP12File || pickingProvisionFile
+            || pickingSavesFolder || pickingMoveSavesFolder || pickingAmiiboBin || pickingIconFromFiles
+    }
+
     private var anyFolderPickerOpen: Bool {
-        pickingPackageFolder || pickingExternalPackageFolder || pickingReconnectFolder || pickingMoveDestination
-            || pickingP12File || pickingProvisionFile || pickingSavesFolder || pickingMoveSavesFolder || pickingAmiiboBin || pickingIconFromFiles
+        packagePicker.isPresented || otherFolderPickerOpen
     }
 
     private var hasModalOverlay: Bool {
@@ -111,6 +122,19 @@ struct SwitchitupRootView: View {
             SwitchTheme.bg.ignoresSafeArea()
             VStack(spacing: 0) {
                 topStatusBar
+                if let banner = library.statusBanner {
+                    HStack {
+                        Image(systemName: "info.circle.fill").foregroundStyle(SwitchTheme.cyan)
+                        Text(banner).font(.subheadline.weight(.medium))
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button("Dismiss") { library.statusBanner = nil }.font(.footnote.weight(.semibold))
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(SwitchTheme.border, lineWidth: 1))
+                    .padding(.horizontal, 32)
+                }
                 Group {
                     switch screen {
                     case .home:
@@ -246,11 +270,11 @@ struct SwitchitupRootView: View {
                     onCancel: { showImportChoice = false },
                     onAddExternal: {
                         showImportChoice = false
-                        pickingExternalPackageFolder = true
+                        beginExternalPackagePicker()
                     },
                     onImportInternal: {
                         showImportChoice = false
-                        pickingPackageFolder = true
+                        packagePicker.begin(.importToIPad)
                     }
                 )
                 .transition(.opacity)
@@ -364,6 +388,9 @@ struct SwitchitupRootView: View {
         }
         .onChange(of: anyFolderPickerOpen) { _, open in
             if open {
+                if !packagePicker.isPresented, let request = packagePicker.request {
+                    _ = packagePicker.finish(request)
+                }
                 SwitchImportBrowser.watchBack {
                     cancelPickers()
                 }
@@ -373,14 +400,38 @@ struct SwitchitupRootView: View {
         }
         .sheet(isPresented: Binding(
             get: { anyFolderPickerOpen },
-            set: { if !$0 { cancelPickers() } }
+            set: {
+                if !$0 {
+                    if packagePicker.request != nil && !otherFolderPickerOpen { packagePicker.dismissPresentation() }
+                    else { cancelPickers() }
+                }
+            }
         )) {
+            let packageRequest = packagePicker.isPresented ? packagePicker.request : nil
             SwitchDocumentPickerSheet(
                 contentTypes: activePickerContentTypes,
                 allowsMultiple: pickingAmiiboBin,
                 asCopy: pickingAmiiboBin || pickingP12File || pickingProvisionFile || pickingIconFromFiles,
-                onPick: { urls in handlePickedURLs(urls) },
-                onCancel: { cancelPickers() }
+                onPick: { urls in
+                    if let request = packageRequest {
+                        guard let purpose = packagePicker.finish(request) else { return }
+                        guard !anyFolderPickerOpen else { return }
+                        if purpose == .external { SwitchDiagnostics.record("External picker: selection callback") }
+                        handlePickedURLs(urls, packagePurpose: purpose)
+                    } else {
+                        handlePickedURLs(urls)
+                    }
+                },
+                onCancel: {
+                    if let request = packageRequest {
+                        if packagePicker.finish(request) == .external {
+                            SwitchDiagnostics.record("External picker: cancelled")
+                            library.statusBanner = "The folder picker was cancelled."
+                        }
+                    } else {
+                        cancelPickers()
+                    }
+                }
             )
             .ignoresSafeArea()
         }
@@ -420,8 +471,7 @@ struct SwitchitupRootView: View {
     // MARK: - Top Status Bar
 
     private func clearAllPickers() {
-        pickingPackageFolder = false
-        pickingExternalPackageFolder = false
+        packagePicker.dismissPresentation()
         pickingReconnectFolder = false
         pickingMoveDestination = false
         pickingP12File = false
@@ -439,8 +489,19 @@ struct SwitchitupRootView: View {
     }
 
     private func cancelPickers() {
+        if pickingExternalPackageFolder {
+            SwitchDiagnostics.record("External picker: dismissed or cancelled before selection")
+            library.statusBanner = "The folder picker closed without returning a selection."
+        }
         if pickingP12File { clearPendingSigningImport() }
+        if let request = packagePicker.request { _ = packagePicker.finish(request) }
         clearAllPickers()
+    }
+
+    private func beginExternalPackagePicker() {
+        SwitchDiagnostics.record("External picker: opening")
+        library.statusBanner = "Select the game folder, then tap Open."
+        packagePicker.begin(.external)
     }
 
     private var activePickerContentTypes: [UTType] {
@@ -459,9 +520,9 @@ struct SwitchitupRootView: View {
         return [.data]
     }
 
-    private func handlePickedURLs(_ urls: [URL]) {
-        let wasPkg = pickingPackageFolder
-        let wasExt = pickingExternalPackageFolder
+    private func handlePickedURLs(_ urls: [URL], packagePurpose: SwitchPackagePickerState.Purpose? = nil) {
+        let wasPkg = packagePurpose == .importToIPad
+        let wasExt = packagePurpose == .external
         let wasReconnect = pickingReconnectFolder
         let wasMove = pickingMoveDestination
         let wasSaves = pickingSavesFolder
@@ -474,6 +535,10 @@ struct SwitchitupRootView: View {
 
         guard let url = urls.first else {
             if wasP12 { clearPendingSigningImport() }
+            if wasExt {
+                SwitchDiagnostics.record("External picker: empty selection")
+                library.statusBanner = "The folder picker returned an empty selection."
+            }
             return
         }
         if wasPkg {
@@ -604,19 +669,6 @@ struct SwitchitupRootView: View {
         ScrollView(.vertical, showsIndicators: false) {
         VStack(spacing: 16) {
             Color.clear.frame(height: 22)
-            if let banner = library.statusBanner {
-                HStack {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(SwitchTheme.mint)
-                    Text(banner).font(.subheadline.weight(.medium))
-                    Spacer()
-                    Button("Dismiss") { library.statusBanner = nil }.font(.footnote.weight(.semibold))
-                }
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(SwitchTheme.border, lineWidth: 1))
-                .padding(.horizontal, 32)
-            }
-
             // Keep the selected title and tiles near the top so the space under the header is used.
             // The dock stays pinned to the bottom.
 
@@ -1469,8 +1521,8 @@ struct SwitchitupRootView: View {
                     screen = .home
                 }
             },
-            onPickPackage: { pickingPackageFolder = true },
-            onAddExternalPackage: { pickingExternalPackageFolder = true },
+            onPickPackage: { packagePicker.begin(.importToIPad) },
+            onAddExternalPackage: { beginExternalPackagePicker() },
             onChooseSavesFolder: {
                 if sw_active_title_id(nil, 0) != 0 {
                     storageBanner = "Close the suspended game before changing the saves location."
@@ -1803,15 +1855,7 @@ struct SwitchitupRootView: View {
         }
         if anyFolderPickerOpen {
             if case .back = cmd {
-                pickingPackageFolder = false
-                pickingExternalPackageFolder = false
-                pickingReconnectFolder = false
-                pickingMoveDestination = false
-                pickingP12File = false
-                pickingProvisionFile = false
-                pickingSavesFolder = false
-                pickingMoveSavesFolder = false
-                pickingAmiiboBin = false
+                cancelPickers()
                 SwitchImportBrowser.dismissPresentedPicker()
                 SwitchImportBrowser.stopWatching()
             }
@@ -2599,7 +2643,7 @@ private struct SwitchSettingsPane: View {
 
             Divider()
 
-            sliderRow(rowIdx: 1, title: "RAM Limiter", valueText: prefs.ramLimitMB == 0 ? "Automatic" : String(format: "%.1f GB", capGB), subtitle: "Soft memory budget respecting your iPad's available memory. Left/Right adjusts; A toggles Automatic.") {
+            sliderRow(rowIdx: 1, title: "RAM Limiter", valueText: prefs.ramLimitMB == 0 ? "Automatic" : String(format: "%.1f GB", capGB), subtitle: "Soft target, not a hard cap. Restart Switchitup to fully apply changes. Left/Right adjusts; A toggles Automatic.") {
                 Slider(
                     value: Binding(
                         get: { prefs.ramLimitMB == 0 ? 0.0 : Double(prefs.ramLimitMB) / 1024.0 },

@@ -4,11 +4,8 @@
 // Built only while open and released when closed (zero gameplay overhead).
 import UIKit
 
-@_silgen_name("sw_user_menu_accent")
-private func gameMenuAccentRGB(_ deep: Int32) -> UInt32
-
 private func gameMenuAccent(deep: Bool) -> UIColor {
-    let rgb = gameMenuAccentRGB(deep ? 1 : 0)
+    let rgb = swUserMenuAccent(deep ? 1 : 0)
     let scale: CGFloat = deep ? 0.75 / 255.0 : 1.0 / 255.0
     return UIColor(red: CGFloat((rgb >> 16) & 255) * scale,
                    green: CGFloat((rgb >> 8) & 255) * scale,
@@ -98,16 +95,20 @@ final class GameSidebarController: NSObject {
 
     func open() {
         guard !isOpen else { return }
+        SwitchDiagnostics.record("In-game sidebar: opening")
         if sw_overlay_input_depth() > 0 { return }   // preparing shaders, amiibo wheel or another overlay already has the controller
         guard let window = Self.keyWindow() else { return }
         isOpen = true
         if !blocked { sw_overlay_input_push(); blocked = true }
+        SwitchDiagnostics.record("In-game sidebar: constructing view")
         let view = GameSidebarView(frame: window.bounds)
+        SwitchDiagnostics.record("In-game sidebar: view constructed")
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.onClose = { [weak self] in self?.close() }
         window.addSubview(view)
         panel = view
         view.present()
+        SwitchDiagnostics.record("In-game sidebar: presented")
     }
 
     func close() {
@@ -329,7 +330,9 @@ private final class GameSidebarView: UIView {
         dotCoral.layer.cornerRadius = 5
         panel.addSubview(dotCoral)
 
+        SwitchDiagnostics.record("In-game sidebar: reading user accent")
         dotCyan.backgroundColor = gameMenuAccent(deep: false)
+        SwitchDiagnostics.record("In-game sidebar: user accent read")
         dotCyan.layer.cornerRadius = 5
         panel.addSubview(dotCyan)
 
@@ -358,7 +361,9 @@ private final class GameSidebarView: UIView {
         hint.font = .systemFont(ofSize: 12, weight: .semibold)
         panel.addSubview(hint)
 
+        SwitchDiagnostics.record("In-game sidebar: building rows")
         rebuild()
+        SwitchDiagnostics.record("In-game sidebar: rows built")
         timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in self?.poll() }
         if let timer { RunLoop.main.add(timer, forMode: .common) }
     }
@@ -448,6 +453,7 @@ private final class GameSidebarView: UIView {
     }
 
     private func buildRoot() {
+        SwitchDiagnostics.record("In-game sidebar: reading amiibo state")
         title.text = "Switchitup"
         var amiibo = ""
         var buf = [CChar](repeating: 0, count: 128)
@@ -461,6 +467,7 @@ private final class GameSidebarView: UIView {
             GameSidebarController.shared.closeThen { dmShowAmiiboWheel() }
         }))
 
+        SwitchDiagnostics.record("In-game sidebar: building performance controls")
         let docked = (getenv("DM_OPMODE").map { atoi($0) != 0 } ?? false)
         rows.append(SidebarRow(title: "Console Mode", symbol: "tv", kind: .choice, detail: docked ? "Docked" : "Handheld", activate: { [weak self] in
             self?.page = .mode
@@ -503,6 +510,7 @@ private final class GameSidebarView: UIView {
             _ = dm_setting_live("DM_AUDIO_MUTE", next)
         })
 
+        SwitchDiagnostics.record("In-game sidebar: building controller controls")
         var ctrlRows: [SidebarRow] = []
         if dm_pad_tap_offered() {
             let tapOn = dm_pad_tap()
@@ -527,7 +535,9 @@ private final class GameSidebarView: UIView {
         }
 
         rows.append(SidebarRow(title: "Shaders & Session", symbol: "", kind: .header))
+        SwitchDiagnostics.record("In-game sidebar: reading shader queue")
         let qSnap = SwitchShaderQueue.snapshot()
+        SwitchDiagnostics.record("In-game sidebar: shader queue read")
         let qDetail = qSnap.isActive && qSnap.total > 0 ? "\(Int(qSnap.fraction * 100))%" : (qSnap.isActive ? "Active" : "")
         rows.append(SidebarRow(title: "Prepare Another Game's Shaders", symbol: "square.stack.3d.up", kind: .choice, detail: qDetail, activate: { [weak self] in
             self?.page = .otherShaders

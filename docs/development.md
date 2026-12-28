@@ -691,6 +691,12 @@ The first Xcode build copies the complete game, so allow free space on the game'
 
 Each prepared game is a scheme in the shared workspace (by default `GameStopad.xcworkspace` beside the NSP folder; `--xcode-workspace`, `XCODE_WORKSPACE` in Spyder, collects games from different folders in one). Give each game its own bundle ID (`--bundle-id`) to keep them installed together; keep it when updating an installed game, as another ID is a separate app with separate saves. The script rejects a bundle ID that another project in the workspace uses. Preparing a game again regenerates only its project and keeps its Release bundle ID and team, including changes made in Xcode; `--bundle-id` / `--team-id` (`BUNDLE_ID` / `TEAM_ID` in Spyder, or `DM_TEAM_ID`) override them. Other manual project edits are replaced; edit `dm/ios/project.yml` for shared changes. Prepare a game again after changing its game files, profile, shaders or the project template; switching games needs only the scheme menu.
 
+### Switchitup performance diagnostics
+
+For a diagnostic-only build, append `-DSWITCHITUP_DIAGNOSTIC=1` to `OTHER_CFLAGS` in an isolated copy of `dm/ios/project.yml`; normal builds do not sample. During foreground play, `[DEBUG-perf]` lines in `Documents/log.txt` sample every 15 seconds: average present rate, instantaneous process CPU as a percentage of all active cores, process footprint, OS headroom, requested RAM budget, thermal state, Low Power Mode and Metal allocations. Samples are not simultaneous; `-1` means unavailable and a zero budget means Automatic. The FPS reading is discarded across suspension and focus changes. iPadOS does not provide an app with temperature in degrees. The RAM setting is a soft budget, not a hard cap; restart Switchitup to apply it to the guest-memory decision made once per process.
+
+For package selection, SwiftUI can dismiss the picker before its UIKit delegate delivers the selected URL. Keep the import or external-link request until the delegate resolves it; cancellation and a newer request invalidate older callbacks.
+
 ### Quick reinstalls
 
 A full install sends the whole app, about 11 GB for Animal Crossing: New Horizons (3 to 4 minutes). The game files can stay on the phone instead:

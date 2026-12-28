@@ -90,8 +90,7 @@ final class SwitchUserProfileStore: ObservableObject {
     }
 }
 
-@_cdecl("sw_user_menu_accent")
-public func swUserMenuAccent(_ deep: Int32) -> UInt32 {
+func swUserMenuAccent(_ deep: Int32) -> UInt32 {
     let preset = SwitchUserProfileStore.shared.activeMenuPreset
     let values = deep != 0 ? preset.deepL : (preset.r, preset.g, preset.b)
     let r = UInt32((values.0 * 255).rounded())

@@ -13,6 +13,7 @@ targets:
       - path: Sources
       - path: ../../Sources/DmHostingController.swift
       - path: ../../Sources/GameMenu.swift
+      - path: ../../Sources/SwitchDiagnostics.swift
       - path: ../../Sources/PrewarmUpload.swift
       - path: ../../Sources/LauncherSettings.swift
       - path: ../../Sources/DmGamepad.m

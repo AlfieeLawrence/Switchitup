@@ -39,6 +39,9 @@ void dm_gamepad_inactive(void);
 void sw_set_game_suspended(int on);
 #import "DmRotation.h"
 #include "ios_audio_channels.h"
+#ifdef SWITCHITUP_DIAGNOSTIC
+#include "switch_perf_sample.h"
+#endif
 
 void front_ios_boot(void);
 int front_ios_boot_ok(void);
@@ -58,6 +61,10 @@ static void front_ios_audio_mute_changed(void);
 static UILabel *front_ios_fps_label(void);
 static UIView *g_bg_bar_box;
 static void front_bg_bar_start(void);
+#ifdef SWITCHITUP_DIAGNOSTIC
+static void switch_perf_start(void);
+static void switch_perf_reset(void);
+#endif
 
 @interface DmGameView : UIView
 @property (nonatomic) CGFloat maxPixelWidth;   // 0: the screen's own pixels; a TV caps the drawable at 1920 across (tv_attach)
@@ -223,6 +230,9 @@ static void launcher_done(void) { [g_root startGame]; }
     [self showFPS:fps ? atoi(fps) != 0 : [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DMShowFPS"] boolValue]];
     front_ios_metrics_refresh();
     front_bg_bar_start();
+#ifdef SWITCHITUP_DIAGNOSTIC
+    switch_perf_start();
+#endif
     [self.view setNeedsLayout]; [self.view layoutIfNeeded];
     UIApplication.sharedApplication.idleTimerDisabled = YES;
     tv_attach();   // a TV connected while the launcher showed
@@ -517,6 +527,45 @@ static NSString *front_ios_thermal_name(void) {
     }
     return @"Unknown";
 }
+
+#ifdef SWITCHITUP_DIAGNOSTIC
+static switch_perf_clock g_perf_clock;
+static NSTimer *g_perf_timer;
+static atomic_bool g_perf_busy;
+
+static void switch_perf_reset(void) {
+    g_perf_clock.valid = false;
+}
+
+static void switch_perf_start(void) {
+    if (g_perf_timer) return;
+    const double started = CACurrentMediaTime();
+    LOG("[DEBUG-perf] enabled: 15-second samples; negative values mean unavailable");
+    g_perf_timer = [NSTimer timerWithTimeInterval:15 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        double now = CACurrentMediaTime();
+        bool active = UIApplication.sharedApplication.applicationState == UIApplicationStateActive &&
+            g_root && g_root.game && !g_root.game.hidden && !sw_game_is_suspended();
+        double fps = switch_perf_fps(&g_perf_clock, mtl_present_count(), now, active);
+        if (!active || atomic_exchange(&g_perf_busy, true)) return;
+        const char *limit = getenv("DM_RAM_LIMIT_MB");
+        long long budget = limit && *limit ? strtoll(limit, NULL, 10) : 0;
+        NSString *thermal = front_ios_thermal_name();
+        BOOL lowPower = NSProcessInfo.processInfo.lowPowerModeEnabled;
+        double metal = g_layer.device ? g_layer.device.currentAllocatedSize / 1048576.0 : -1;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            uint64_t used = 0, available = 0;
+            sw_memory_stats(&used, &available);
+            double cpu = front_ios_cpu_percent();
+            LOG("[DEBUG-perf] wall_s=%.0f fps_avg=%.2f cpu_device_instant_pct=%.1f footprint_mib=%.1f os_headroom_mib=%.1f ram_budget_mib=%lld thermal=%s low_power=%d metal_alloc_mib=%.1f",
+                now - started, fps, cpu, used ? used / 1048576.0 : -1, available / 1048576.0,
+                budget, thermal.UTF8String, lowPower, metal);
+            atomic_store(&g_perf_busy, false);
+        });
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:g_perf_timer forMode:NSRunLoopCommonModes];
+}
+#endif
 
 static void front_ios_metrics_tick(void) {
     if (!g_metrics) return;
@@ -1544,6 +1593,9 @@ void front_ios_return_to_menu(void) {
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_ios_return_to_menu(); }); return; }
     if (!g_root || !g_root.game) return;
     if (sw_game_is_suspended()) return;
+#ifdef SWITCHITUP_DIAGNOSTIC
+    switch_perf_reset();
+#endif
     sw_set_game_suspended(1);
     dm_gamepad_reset();
     dm_gamepad_inactive();
@@ -1581,6 +1633,9 @@ void front_ios_resume_game(void) {
         return;
     }
     if (!sw_game_is_suspended()) return;
+#ifdef SWITCHITUP_DIAGNOSTIC
+    switch_perf_reset();
+#endif
     sw_set_game_suspended(0);
     // Apply any live settings updated while on the Home/Settings screens
     const char *op = getenv("DM_OPMODE"); if (op) dm_setting_live("DM_OPMODE", op);
@@ -1729,6 +1784,9 @@ static void save_sync_background(void) {
 }
 
 void front_ios_focus_event(int ev) {
+#ifdef SWITCHITUP_DIAGNOSTIC
+    switch_perf_reset();
+#endif
     if (!g_layer || sw_game_is_suspended()) return;
     switch (ev) {
         case 0: dm_movie_active(0); dm_gamepad_inactive(); dm_focus_set(2); break;

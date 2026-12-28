@@ -660,34 +660,73 @@ final class SwitchLibraryStore: ObservableObject {
     }
 
     func linkExternalPackageFolder(from pickedURL: URL) {
+        SwitchDiagnostics.record("External link: started")
         let scoped = pickedURL.startAccessingSecurityScopedResource()
+        SwitchDiagnostics.record(scoped ? "External link: security scope granted" : "External link: security scope not granted")
         defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
         let pkgURL = pickedURL
 
         let manURL = pkgURL.appendingPathComponent("manifest.json")
-        guard let data = try? Data(contentsOf: manURL),
-              let man = try? JSONDecoder().decode(SwitchGameManifest.self, from: data) else {
-            statusBanner = "Selected folder is missing a valid manifest.json. Enter the .swpkg folder and tap Open."
+        let data: Data
+        do {
+            SwitchDiagnostics.record("External link: reading manifest")
+            data = try Data(contentsOf: manURL)
+        } catch {
+            SwitchDiagnostics.record("External link: manifest read failed", error: error)
+            statusBanner = "Could not read the selected folder's manifest.json: \(SwitchDiagnostics.errorDescription(error))"
             return
         }
+        let man: SwitchGameManifest
+        do {
+            man = try JSONDecoder().decode(SwitchGameManifest.self, from: data)
+        } catch {
+            SwitchDiagnostics.record("External link: manifest decode failed", error: error)
+            let detail: String
+            if let decoding = error as? DecodingError {
+                detail = String(describing: decoding)
+            } else {
+                detail = SwitchDiagnostics.errorDescription(error)
+            }
+            statusBanner = "The selected folder's manifest.json is invalid: \(detail)"
+            return
+        }
+        SwitchDiagnostics.record("External link: checking game data")
         guard Self.folderHasRomFS(pkgURL) else {
-            statusBanner = "Selected external folder is missing romfs.img or romfs/."
+            do {
+                _ = try FileManager.default.contentsOfDirectory(at: pkgURL, includingPropertiesForKeys: nil)
+                SwitchDiagnostics.record("External link: game data missing")
+                statusBanner = "Selected external folder is missing romfs.img, RomFS.img or romfs/."
+            } catch {
+                SwitchDiagnostics.record("External link: folder listing failed", error: error)
+                statusBanner = "Could not inspect the selected folder: \(SwitchDiagnostics.errorDescription(error))"
+            }
             return
         }
         let bookmarkB64: String
         var records: [SwitchExternalGameRecord]
         do {
+            SwitchDiagnostics.record("External link: creating bookmark")
             bookmarkB64 = try pkgURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil).base64EncodedString()
+        } catch {
+            SwitchDiagnostics.record("External link: bookmark failed", error: error)
+            statusBanner = "Could not save access to the selected game folder: \(SwitchDiagnostics.errorDescription(error))"
+            return
+        }
+        do {
+            SwitchDiagnostics.record("External link: loading registry")
             records = try loadExternalRecordsChecked()
         } catch {
-            statusBanner = "Could not save access to the selected game folder: \(error.localizedDescription)"
+            SwitchDiagnostics.record("External link: registry read failed", error: error)
+            statusBanner = "Could not read the external-game list: \(SwitchDiagnostics.errorDescription(error))"
             return
         }
         let localDir = Self.externalCacheRootURL.appendingPathComponent(man.title_id, isDirectory: true)
         do {
+            SwitchDiagnostics.record("External link: caching game metadata and code")
             try Self.syncSmallLocalFiles(from: pkgURL, to: localDir, iconName: man.icon)
         } catch {
-            statusBanner = "Could not cache local game code for \(man.name): \(error.localizedDescription)"
+            SwitchDiagnostics.record("External link: local cache failed", error: error)
+            statusBanner = "Could not cache local game code: \(SwitchDiagnostics.errorDescription(error))"
             return
         }
 
@@ -706,16 +745,20 @@ final class SwitchLibraryStore: ObservableObject {
             cacheOnExternalDrive: existingCachePref,
             addedAt: Date().timeIntervalSince1970
         ))
+        SwitchDiagnostics.record("External link: saving registry")
         do { try saveExternalRecordsChecked(records) }
         catch {
-            statusBanner = "Could not save the external game entry: \(error.localizedDescription)"
+            SwitchDiagnostics.record("External link: registry write failed", error: error)
+            statusBanner = "Could not save the external game entry: \(SwitchDiagnostics.errorDescription(error))"
             return
         }
 
+        SwitchDiagnostics.record("External link: registry saved")
         let hasInternal = FileManager.default.fileExists(atPath: Self.gamesRootURL.appendingPathComponent(man.title_id).path)
         let extra = hasInternal ? " (Your internal copy and saves were kept.)" : " (RomFS & shaders read directly from \(vol).)"
         statusBanner = "Added \(man.name) from external drive\(extra)"
         reload()
+        SwitchDiagnostics.record("External link: library reloaded")
         if isAppFrameworksWritable, let linked = games.first(where: { $0.titleID.caseInsensitiveCompare(man.title_id) == .orderedSame }) {
             _ = try? stageGameCodeIntoAppBundle(linked)
         }
