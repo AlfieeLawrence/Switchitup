@@ -2,6 +2,17 @@
 
 Short handoff notes for whoever picks this up next. Newest first.
 
+## 2026-12-28 — test17 built: test16 feedback fixes
+
+- `Switchitup-test17.ipa` built clean in WSL2 (SHA-256 `5faedabf3ff17e3416e4c6e3b235f374f4b8b1cad1cdcd19ad2cad2e48467311`), copied to `C:\Users\alfie\Downloads\`. Plain IPA.
+- Changes (all in `dm/ios/Sources/`):
+  - **Controller can't close a game**: `sw_check_menu_chord` now also fires on SL+SR for live-input Joy-Cons and on L+R for Switch 2 pads (previously only L+R+Menu/Options on extended gamepads). Home/Share still open the sidebar on extended pads.
+  - **Default handheld/docked**: `SwitchGamePrefs.load(for:)` falls back to the `sw.game.global.` scope when a game has no saved settings of its own — set Console Mode under Global Defaults and every uncustomised game inherits it.
+  - **Prompt controller nav**: the player prompt card is now navigable — up/down highlight Done/Cancel/Split/Reassign (orange border), A activates, left/right scroll the player tiles. X/Y shortcuts kept.
+  - **Split Joy-Con buttons**: iOS reports Joy-Con face buttons by label, so the old positional rotation was wrong. Fixed in both paths: `pad_live_buttons` (separate Joy-Cons, live input) now maps A→A/B→B/X→X/Y→Y, and `sw_combined_split_input` right half likewise; left Joy-Con's D-pad maps to face buttons Down→A/Left→B/Right→X/Up→Y (`jc1_sideways_buttons` in `dm/host/pad_jc1.h`). Shoulder/trigger reads now also accept analog `value > 0.5` (should fix dead SL/SR if iOS exposes them as analog).
+- Verified: IPA build succeeded; `test_staged_game_code` + `test_package_picker` pass.
+- iPad test: same checklist as test16 plus — close a game with a controller (SL+SR on Joy-Con, Home/Share or L+R+Menu otherwise), set Global Defaults → Console Mode → Docked and check a game boots docked, navigate the player prompt with a controller only, and check split Joy-Con buttons incl. SL/SR.
+
 ## 2026-12-28 — test16 branch built, awaiting iPad test
 
 - Branch `wip/copilot-test15-16`, commit `fa56189` (Copilot's test15+test16 WIP, committed as found). Picker-selection and menu-accent fixes were already in `5bda06e` — not redone.

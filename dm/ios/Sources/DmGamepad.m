@@ -1105,11 +1105,21 @@ static BOOL pad_usable(GCController *c) {
 }
 static uint64_t pad_live_buttons(GCControllerLiveInput *input) {
     uint64_t m = 0;
-    #define K(name, bit) if (input.buttons[name].pressedInput.pressed) m |= 1ull << bit
-    K(GCInputButtonX, B_A); K(GCInputButtonA, B_B); K(GCInputButtonY, B_X); K(GCInputButtonB, B_Y);
+    // iOS reports a Joy-Con's face buttons by label, so map them straight through rather
+    // than by position: held sideways the labels still name the same Switch buttons.
+    #define K(name, bit) do { id<GCButtonElement> i = input.buttons[name]; id<GCPressedStateInput, GCLinearInput> p = i.pressedInput; if (p.pressed || p.value > 0.5f) m |= 1ull << bit; } while (0)
+    K(GCInputButtonA, B_A); K(GCInputButtonB, B_B); K(GCInputButtonX, B_X); K(GCInputButtonY, B_Y);
     K(GCInputLeftShoulder, B_L); K(GCInputRightShoulder, B_R); K(GCInputLeftTrigger, B_ZL); K(GCInputRightTrigger, B_ZR);
     K(GCInputButtonMenu, B_PLUS); K(GCInputButtonOptions, B_MINUS); K(GCInputLeftThumbstickButton, B_LS);
+    K(GCInputRightThumbstickButton, B_RS);
     #undef K
+    id<GCDirectionPadElement> dp = input.dpads[GCInputDirectionPad];
+    if (dp && dp != pad_live_stick(input)) {   // a real direction pad, not the stick reported under the same key
+        if (dp.xAxis.value < -0.55f) m |= DM_BTN_LEFT;
+        if (dp.xAxis.value > 0.55f) m |= DM_BTN_RIGHT;
+        if (dp.yAxis.value > 0.55f) m |= DM_BTN_UP;
+        if (dp.yAxis.value < -0.55f) m |= DM_BTN_DOWN;
+    }
     return m;
 }
 // ---- Switchitup Joy-Con Pair Detection, Split / Rejoin & Per-Controller Profiles ----
@@ -1297,13 +1307,14 @@ static void sw_combined_split_input(GCExtendedGamepad *g, uint64_t *left, uint64
                                     float *leftX, float *leftY, float *rightX, float *rightY) {
     // Software Virtual Split for an iPadOS system-combined Joy-Con (L/R):
     // Left Joy-Con (- / Player 1) held horizontally (SL/SR on top):
-    //   Stick: sideways_x = +vertical_y, sideways_y = -vertical_x (verified working)
-    //   Face buttons (D-pad): Up->A(Right), Right->B(Bottom), Left->X(Top), Down->Y(Left)
+    //   Stick: sideways_x = -vertical_y, sideways_y = +vertical_x (verified working)
+    //   Face buttons: iOS reports the direction pad by direction; held sideways its presses land
+    //   on the face-button diamond as Down->A, Left->B, Right->X, Up->Y (pad_jc1.h jc1_sideways_buttons).
     uint64_t m1 = 0;
-    if (g.dpad.up.isPressed)    m1 |= 1ull << B_A;
-    if (g.dpad.right.isPressed) m1 |= 1ull << B_B;
-    if (g.dpad.left.isPressed)  m1 |= 1ull << B_X;
-    if (g.dpad.down.isPressed)  m1 |= 1ull << B_Y;
+    if (g.dpad.down.isPressed) m1 |= 1ull << B_A;
+    if (g.dpad.left.isPressed) m1 |= 1ull << B_B;
+    if (g.dpad.right.isPressed) m1 |= 1ull << B_X;
+    if (g.dpad.up.isPressed)   m1 |= 1ull << B_Y;
     if (g.leftShoulder.isPressed) m1 |= 1ull << B_L;
     if (g.leftTrigger.isPressed)  m1 |= 1ull << B_R;
     if (g.buttonOptions && g.buttonOptions.isPressed) m1 |= 1ull << B_PLUS;
@@ -1318,12 +1329,12 @@ static void sw_combined_split_input(GCExtendedGamepad *g, uint64_t *left, uint64
 
     // Right Joy-Con (+ / Player 2) held horizontally (90° CW so SL/SR is on top, stick on left, ABXY on right):
     //   Stick: sideways_x = +vertical_y, sideways_y = -vertical_x
-    //   Face buttons (Nintendo-labelled ABXY rotated 90° CW): X(Top)->A(Right), A(Right)->B(Bottom), Y(Left)->X(Top), B(Bottom)->Y(Left)
+    //   Face buttons: iOS reports them by label, so each label produces the same game button.
     uint64_t m2 = 0;
-    if (g.buttonX.isPressed) m2 |= 1ull << B_A;
-    if (g.buttonA.isPressed) m2 |= 1ull << B_B;
-    if (g.buttonY.isPressed) m2 |= 1ull << B_X;
-    if (g.buttonB.isPressed) m2 |= 1ull << B_Y;
+    if (g.buttonA.isPressed) m2 |= 1ull << B_A;
+    if (g.buttonB.isPressed) m2 |= 1ull << B_B;
+    if (g.buttonX.isPressed) m2 |= 1ull << B_X;
+    if (g.buttonY.isPressed) m2 |= 1ull << B_Y;
     if (g.rightShoulder.isPressed) m2 |= 1ull << B_L;
     if (g.rightTrigger.isPressed)  m2 |= 1ull << B_R;
     if (g.buttonMenu.isPressed)    m2 |= 1ull << B_PLUS;
@@ -1400,6 +1411,16 @@ static void read_pad(GCController *c) {
         sw_apply_pad_profile(isR ? 1 : 0, &b, &sx, &sy, &zx, &zy);
         if (atomic_load(&g_jc_split_mode) && sw_joycon_pair_state() == 1) {
             int p = isR;
+            if (!isR) {
+                // Held sideways the left Joy-Con's direction pad sits on the face-button diamond:
+                // Down->A, Left->B, Right->X, Up->Y (pad_jc1.h jc1_sideways_buttons).
+                uint64_t dirs = b & (DM_BTN_LEFT | DM_BTN_UP | DM_BTN_RIGHT | DM_BTN_DOWN);
+                b &= ~dirs;
+                if (dirs & DM_BTN_DOWN)  b |= 1ull << B_A;
+                if (dirs & DM_BTN_LEFT)  b |= 1ull << B_B;
+                if (dirs & DM_BTN_RIGHT) b |= 1ull << B_X;
+                if (dirs & DM_BTN_UP)    b |= 1ull << B_Y;
+            }
             int32_t st[4] = {0};
             stick_deadzone_stick_f(sx, sy, stick_deadzone_for(p, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
             dm_pad_players(pad_slot_mask(&g_slots) | 0x3u);
@@ -1602,6 +1623,8 @@ static int g_cp_lost_player = -1;
 static int cp_is_active(void) { return cp_blocks_input(g_cp.phase); }
 static UIView *g_cp_view; static UILabel *g_cp_count; static UIButton *g_cp_done_btn;
 static UIButton *g_cp_split_btn; static UIStackView *g_cp_slots; static NSString *g_cp_slots_signature; static dispatch_semaphore_t g_cp_done;
+static UIButton *g_cp_cancel_btn, *g_cp_reassign_btn; static UIScrollView *g_cp_scroller;
+static NSMutableArray<UIButton *> *g_cp_btns; static int g_cp_sel; static uint64_t g_cp_ui_prev;
 static void cp_reassign(void);
 static int sw_controller_held(GCController *c);
 @interface DmCtrlPrompt : NSObject @end
@@ -1670,6 +1693,28 @@ static UIButton *cp_button(const char *title, SEL action, int primary) {
     cfg.title = @(title); cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule; cfg.buttonSize = UIButtonConfigurationSizeLarge;
     UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
     [b addTarget:g_cp_target action:action forControlEvents:UIControlEventTouchUpInside]; return b;
+}
+static int cp_visible_buttons(void) {
+    int n = 0; for (UIButton *b in g_cp_btns) if (!b.hidden) n++;
+    return n;
+}
+static UIButton *cp_sel_button(void) {
+    int i = 0;
+    for (UIButton *b in g_cp_btns) { if (b.hidden) continue; if (i == g_cp_sel) return b; i++; }
+    return nil;
+}
+static void cp_apply_sel(void) {   // the Switch-style highlight on the button a controller has selected
+    int n = cp_visible_buttons();
+    if (!n) return;
+    if (g_cp_sel < 0 || g_cp_sel >= n) g_cp_sel = 0;
+    int i = 0;
+    for (UIButton *b in g_cp_btns) {
+        if (b.hidden) continue;
+        BOOL on = i == g_cp_sel; i++;
+        b.layer.borderWidth = on ? 2.5 : 0;
+        b.layer.borderColor = [UIColor colorWithRed:1 green:0.62 blue:0.2 alpha:1].CGColor;
+        b.layer.cornerRadius = 22;
+    }
 }
 static void cp_refresh_slots(void) {
     NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
@@ -1749,6 +1794,7 @@ static void cp_show(void) {   // the card once per prompt; its count and its Don
         g_cp_split_btn = cp_button("Split Joy-Cons", @selector(split), 0);
         UIScrollView *scroller = [UIScrollView new];
         scroller.showsHorizontalScrollIndicator = YES;
+        g_cp_scroller = scroller;
         g_cp_slots = [UIStackView new]; g_cp_slots.axis = UILayoutConstraintAxisHorizontal; g_cp_slots.spacing = 10;
         g_cp_slots.translatesAutoresizingMaskIntoConstraints = NO;
         [scroller addSubview:g_cp_slots];
@@ -1760,12 +1806,13 @@ static void cp_show(void) {   // the card once per prompt; its count and its Don
             [g_cp_slots.heightAnchor constraintEqualToAnchor:scroller.frameLayoutGuide.heightAnchor],
             [scroller.heightAnchor constraintEqualToConstant:126]
         ]];
-        UIButton *reassign = cp_button("Y  Change Player Order", @selector(reassign), 0);
-        reassign.hidden = g_merge;
-        UIStackView *actions = [[UIStackView alloc] initWithArrangedSubviews:@[g_cp_done_btn, cp_button(t[CP_TEXT_CANCEL], @selector(cancel), 0)]];
+        g_cp_reassign_btn = cp_button("Y  Change Player Order", @selector(reassign), 0);
+        g_cp_reassign_btn.hidden = g_merge;
+        g_cp_cancel_btn = cp_button(t[CP_TEXT_CANCEL], @selector(cancel), 0);
+        UIStackView *actions = [[UIStackView alloc] initWithArrangedSubviews:@[g_cp_done_btn, g_cp_cancel_btn]];
         actions.spacing = 16; actions.distribution = UIStackViewDistributionFillEqually;
         NSString *title = g_cp_lost_player >= 0 ? [NSString stringWithFormat:@"Player %d disconnected", g_cp_lost_player + 1] : @(t[CP_TEXT_TITLE]);
-        UIStackView *card = [[UIStackView alloc] initWithArrangedSubviews:@[cp_label(title.UTF8String, 26, UIFontWeightBold, 1), cp_label(t[CP_TEXT_HINT], 17, UIFontWeightRegular, 0.6), scroller, g_cp_count, g_cp_split_btn, reassign, actions]];
+        UIStackView *card = [[UIStackView alloc] initWithArrangedSubviews:@[cp_label(title.UTF8String, 26, UIFontWeightBold, 1), cp_label(t[CP_TEXT_HINT], 17, UIFontWeightRegular, 0.6), scroller, g_cp_count, g_cp_split_btn, g_cp_reassign_btn, actions]];
         card.axis = UILayoutConstraintAxisVertical; card.spacing = 14; [card setCustomSpacing:28 afterView:g_cp_count];
         card.layoutMargins = UIEdgeInsetsMake(32, 36, 28, 36); card.layoutMarginsRelativeArrangement = YES;
         card.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.11 alpha:1]; card.layer.cornerRadius = 28;
@@ -1785,6 +1832,9 @@ static void cp_show(void) {   // the card once per prompt; its count and its Don
             [card.widthAnchor constraintEqualToAnchor:vertical.frameLayoutGuide.widthAnchor]
         ]];
         [w addSubview:scrim]; g_cp_view = scrim;
+        g_cp_btns = [NSMutableArray arrayWithObjects:g_cp_split_btn, g_cp_reassign_btn, g_cp_done_btn, g_cp_cancel_btn, nil];
+        g_cp_sel = [g_cp_btns indexOfObject:g_cp_done_btn];
+        g_cp_ui_prev = 0;
     }
     cp_refresh_slots();
     g_cp_count.text = @(t[CP_TEXT_COUNT]);
@@ -1796,12 +1846,13 @@ static void cp_show(void) {   // the card once per prompt; its count and its Don
     UIButtonConfiguration *splitConfig = g_cp_split_btn.configuration;
     splitConfig.title = split ? @"X  Rejoin Joy-Cons" : (g_cp_split_btn.enabled ? @"X  Split Joy-Cons (2 players)" : @"Split requires Joy-Cons in players 1 and 2");
     g_cp_split_btn.configuration = splitConfig;
+    cp_apply_sel();
 }
 // One step of the prompt (a button, a touch on the card, a controller joining, coming or going); returns whether it keeps the game's input
 static int cp_poll(void) {
     if (g_cp.phase == CP_IDLE) return 0;
     if (!g_cp_force && dm_game_sidebar_is_open()) return 1;
-    int joined = dm_players_reported(), toggled = 0;
+    int joined = dm_players_reported(), toggled = 0, ui_a = 0;
     if (g_cp.phase == CP_OPEN) {
         uint64_t state = sw_ui_pad_state(NULL, NULL);
         int x = (state & DM_BTN_X) != 0, y = (state & DM_BTN_Y) != 0;
@@ -1823,8 +1874,32 @@ static int cp_poll(void) {
             joined = dm_players_reported();
             toggled = 1;
         }
+        // Controller navigation of the card, as on a Switch menu: up/down pick a button, A presses it.
+        uint64_t pressed = state & ~g_cp_ui_prev;
+        g_cp_ui_prev = state;
+        if (pressed & (DM_BTN_UP | DM_BTN_DOWN)) {
+            int n = cp_visible_buttons();
+            if (n > 1) {
+                g_cp_sel += (pressed & DM_BTN_UP) ? -1 : 1;
+                g_cp_sel = (g_cp_sel % n + n) % n;
+                cp_apply_sel();
+            }
+        }
+        if (g_cp_scroller && (pressed & (DM_BTN_LEFT | DM_BTN_RIGHT))) {
+            CGFloat maxX = MAX(0, g_cp_scroller.contentSize.width - g_cp_scroller.bounds.size.width);
+            CGFloat nx = g_cp_scroller.contentOffset.x + ((pressed & DM_BTN_RIGHT) ? 140 : -140);
+            [g_cp_scroller setContentOffset:CGPointMake(MIN(MAX(nx, 0), maxX), 0) animated:YES];
+        }
+        if (pressed & DM_BTN_A) {
+            UIButton *b = cp_sel_button();
+            if (b == g_cp_done_btn) { g_cp_confirm = 1; ui_a = 1; }
+            else if (b == g_cp_cancel_btn) { g_cp_cancel = 1; ui_a = 1; }
+            else if (b == g_cp_split_btn) { sw_joycon_split_mode_set(!sw_joycon_split_mode_get()); toggled = 1; ui_a = 1; }
+            else if (b == g_cp_reassign_btn) { cp_reassign(); toggled = 1; ui_a = 1; }
+        }   // with no card built yet A falls through to the prompt's own confirm
     }
     int a, b; cp_buttons(&a, &b);
+    if (ui_a) a = 0;
     if (toggled) { g_cp.a_up = !a; g_cp.b_up = !b; }
     int confirm = g_cp_confirm, cancel = g_cp_cancel; g_cp_confirm = g_cp_cancel = 0;
     cp_phase was = g_cp.phase, ph = cp_step(&g_cp, joined, cp_waiting(), a, b, confirm, cancel);
@@ -1835,6 +1910,7 @@ static int cp_poll(void) {
             g_cp_join_override = 0;
         }
         [g_cp_view removeFromSuperview]; g_cp_view = nil; g_cp_count = nil; g_cp_done_btn = nil; g_cp_split_btn = nil; g_cp_slots = nil; g_cp_slots_signature = nil;
+        g_cp_cancel_btn = nil; g_cp_reassign_btn = nil; g_cp_scroller = nil; g_cp_btns = nil; g_cp_ui_prev = 0;
         LOG("front end: controller prompt closed: %d players (%s)", joined, g_cp.ok ? "done" : "canceled");
         g_cp_ok = g_cp.ok;
         if (g_cp_done) { dispatch_semaphore_signal(g_cp_done); g_cp_done = nil; }
@@ -2042,10 +2118,19 @@ static void sw_check_menu_chord(GCController *c) {
     int chord = 0;
     for (GCController *p in GCController.controllers) {
         GCExtendedGamepad *g = p.extendedGamepad;
-        if (!g) continue;
+        if (!g) {
+            // A lone Joy-Con has no menu chord buttons: SL + SR opens the sidebar instead.
+            GCControllerLiveInput *input = pad_live_input(p);
+            if (input && (pad_live_buttons(input) & (DM_BTN_L | DM_BTN_R)) == (DM_BTN_L | DM_BTN_R)) { chord = 1; break; }
+            continue;
+        }
         int bumpers = g.leftShoulder.pressed && g.rightShoulder.pressed;
         int extra = g.buttonMenu.pressed || (g.buttonOptions && g.buttonOptions.pressed);
         if (bumpers && extra) { chord = 1; break; }
+    }
+    for (s2_pad *d = dm_switch2_pads(); d && !chord; d = d->next) {
+        uint64_t m; int32_t st[4];
+        if (s2_pad_input(&d->st, &m, st) && (m & (DM_BTN_L | DM_BTN_R)) == (DM_BTN_L | DM_BTN_R)) chord = 1;
     }
     if (chord && !g_chord_held) {
         g_chord_held = 1;
