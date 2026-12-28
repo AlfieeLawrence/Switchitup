@@ -107,6 +107,15 @@ int main(void) {
     dm_game_set_override(NULL);
     CHECK(!strcmp(DM_GAME_ID, "010049900F546000"), "override cleared");
 
+    // Packaged game.tsv files use 16-digit hexadecimal IDs without a 0x prefix.
+    write_file(p1, "title_id\t0400C3F00006E000\nprogram_id\t0400C3F00006E000\n");
+    CHECK(dm_game_load_file(p1) == 1, "load raw game profile");
+    CHECK(!strcmp(DM_GAME_ID, "0400C3F00006E000"), "raw title_id");
+    CHECK(DM_GAME_PROGRAM_ID == 0x0400C3F00006E000ull, "raw hexadecimal program_id");
+    write_file(p1, "title_id\t0100000000010000\nprogram_id\t0100000000010000\n");
+    CHECK(dm_game_load_file(p1) == 1, "load numeric-only raw game profile");
+    CHECK(DM_GAME_PROGRAM_ID == 0x0100000000010000ull, "numeric-only program_id is hexadecimal");
+
     unlink(p1);
     unlink(p2);
     rmdir(tmp);

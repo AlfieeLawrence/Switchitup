@@ -88,6 +88,16 @@ Switchitup supports playing converted `.swpkg` games directly from external USB-
 
 ---
 
+## Local Network Play
+
+1. Select the game in **Settings → Local Play**, enable **Local Network Play (LAN)** and allow FlekDeck local network access.
+2. Connect both devices to the same local network. For a Switch running `ldn_mitm`, enter its local IPv4 address under **Manual Peer IP Addresses**.
+3. Start the game and use its own local play menu to host or join. Close and reopen the game after changing the network settings; resuming a suspended game keeps its previous settings.
+
+Local Wireless requires `ldn_mitm` on the Switch. A stock Switch needs a game with its own LAN Play mode. Compatibility varies by game; physical iPad-to-Switch testing is still needed.
+
+---
+
 ## First-Launch Pipeline Preparation
 
 On a game's first launch (when its pipeline cache is not yet ready), Switchitup shows a preparation progress screen offering two choices (usable by touch or controller):

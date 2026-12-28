@@ -1310,7 +1310,7 @@ struct SwitchitupRootView: View {
     private func launchOrResume(_ pkg: SwitchGamePackage) {
         library.recordGamePlayed(pkg.titleID)
         let prefs = SwitchGamePrefs.load(for: pkg.titleID)
-        prefs.applyToEnvironment()
+        prefs.applyToEnvironment(applyNetwork: activeSuspendedTitleID != pkg.titleID)
 
         if activeSuspendedTitleID == pkg.titleID {
             pad.stop()
@@ -2513,7 +2513,7 @@ private struct SwitchSettingsPane: View {
 
     private var localPlaySection: some View {
         VStack(alignment: .leading, spacing: 16) {
-            settingRow(title: "Local Network Play (LAN)", rowIdx: 0, subtitle: "Enables same-room Wi-Fi multiplayer with other Switchitup devices, official Switch LAN Play modes, or a Switch running ldn_mitm.") {
+            settingRow(title: "Local Network Play (LAN)", rowIdx: 0, subtitle: "Enable before starting the game. Changes require closing and reopening the game.") {
                 Toggle("", isOn: $prefs.lanPlay).labelsHidden()
             }
             Divider()
@@ -2548,7 +2548,7 @@ private struct SwitchSettingsPane: View {
                     .padding(.horizontal, 12).padding(.vertical, 10)
                     .background(SwitchTheme.bg, in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(SwitchTheme.border, lineWidth: 1))
-                    Text("Same-room Wi-Fi devices are discovered automatically. Enter a Switch or iPad's local IP here if automatic discovery is blocked by your router.")
+                    Text("Switchitup devices use Wi-Fi discovery. For a Switch running ldn_mitm, enter its local IPv4 address here; enter multiple addresses separated by commas.")
                         .font(.caption).foregroundStyle(SwitchTheme.muted)
                 }
                 .padding(10)
@@ -2559,10 +2559,10 @@ private struct SwitchSettingsPane: View {
             .id("srow_1")
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Nearby Nintendo Switch Compatibility Note").font(.footnote.weight(.bold))
-                Text("• Stock Nintendo Switch: works for games with built-in LAN Play mode (e.g. Mario Kart 8 Deluxe LAN mode) over the same Wi-Fi.")
+                Text("Joining a local session").font(.footnote.weight(.bold))
+                Text("Connect both devices to the same local network and allow FlekDeck local network access. Open the game's local play menu to host or join.")
                     .font(.caption).foregroundStyle(SwitchTheme.muted)
-                Text("• Modded Switch (CFW + ldn_mitm): interoperates directly over UDP/TCP port 11452 for Local Wireless games.")
+                Text("Local Wireless requires a Switch running ldn_mitm; a stock Switch needs a game with its own LAN Play mode. Compatibility varies by game and has not been verified on this iPad.")
                     .font(.caption).foregroundStyle(SwitchTheme.muted)
             }
             .padding(14)

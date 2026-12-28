@@ -1517,7 +1517,7 @@ struct SwitchGamePrefs: Equatable {
         d.set(selectedAmiibo, forKey: p + "selectedAmiibo")
     }
 
-    func applyToEnvironment() {
+    func applyToEnvironment(applyNetwork: Bool) {
         setenv("DM_FPS_TARGET", fpsTarget, 1)
         setenv("DM_FRAMEGEN", (fpsTarget == "30" && frameGen) ? "1" : "0", 1)
         setenv("DM_OPMODE", opMode, 1)
@@ -1560,11 +1560,9 @@ struct SwitchGamePrefs: Equatable {
         } else {
             unsetenv("DM_RAM_LIMIT_MB")
         }
-        setenv("DM_NETWORK", lanPlay ? "lan" : "off", 1)
-        if !lanPeers.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            setenv("DM_LAN_PEERS", lanPeers, 1)
-        } else {
-            unsetenv("DM_LAN_PEERS")
+        if applyNetwork {
+            setenv("DM_NETWORK", lanPlay ? "lan" : "off", 1)
+            setenv("DM_LAN_PEERS", lanPeers.trimmingCharacters(in: .whitespacesAndNewlines), 1)
         }
         if !selectedAmiibo.isEmpty {
             let url = SwitchAmiiboStore.amiiboDirURL.appendingPathComponent(selectedAmiibo)

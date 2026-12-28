@@ -100,7 +100,11 @@ static void apply_kv(dm_game_t *g, const char *k, const char *v, const char *v2)
     // Only used while the id is still the built-in default, so an explicit "id" row always wins.
     else if (!strcmp(k, "title_id") && v[0] && (!g->id || !strcmp(g->id, "0000000000002000"))) g->id = prof_dup(v);
     else if (!strcmp(k, "name")) g->name = prof_dup(v);
-    else if (!strcmp(k, "program_id") && parse_u64(v, &u)) g->program_id = u;
+    else if (!strcmp(k, "program_id")) {
+        if (strlen(v) == 16 && strspn(v, "0123456789abcdefABCDEF") == 16)
+            g->program_id = strtoull(v, NULL, 16);
+        else if (parse_u64(v, &u)) g->program_id = u;
+    }
     else if (!strcmp(k, "modules")) {
         g->nmod = 0;
         char *copy = strdup(v);
