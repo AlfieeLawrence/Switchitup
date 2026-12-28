@@ -156,6 +156,105 @@ struct SwitchUserSaveEntry: Identifiable, Hashable {
     let modifiedDate: Date?
 }
 
+final class SwitchSaveLocation {
+    static let shared = SwitchSaveLocation()
+    private let bookmarkKey = "sw.saves.bookmarks"
+    private var openedURL: URL?
+
+    private func checkDirectory(_ url: URL) throws {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw NSError(domain: "SwitchitupSaves", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "The selected saves folder is unavailable. Reconnect it or choose another folder."
+            ])
+        }
+        _ = try FileManager.default.contentsOfDirectory(atPath: url.path)
+        guard FileManager.default.isWritableFile(atPath: url.path) else {
+            throw NSError(domain: "SwitchitupSaves", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "The selected saves folder is read-only."
+            ])
+        }
+    }
+
+    func readyURL() throws -> URL {
+        let defaults = UserDefaults.standard
+        guard let path = defaults.string(forKey: "sw.saves.root"), !path.isEmpty else {
+            let url = SwitchLibraryStore.defaultSavesRootURL
+            try checkDirectory(url)
+            return url
+        }
+        if let openedURL {
+            do {
+                try checkDirectory(openedURL)
+                return openedURL
+            } catch {
+                if sw_active_title_id(nil, 0) != 0 { throw error }
+                openedURL.stopAccessingSecurityScopedResource()
+                self.openedURL = nil
+            }
+        }
+        var url = URL(fileURLWithPath: path, isDirectory: true)
+        var bookmarks = defaults.dictionary(forKey: bookmarkKey) as? [String: Data] ?? [:]
+        if let data = bookmarks[path] {
+            var stale = false
+            url = try URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+            let scoped = url.startAccessingSecurityScopedResource()
+            do {
+                try checkDirectory(url)
+                let fresh = stale
+                    ? try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+                    : data
+                bookmarks[url.path] = fresh
+                defaults.set(bookmarks, forKey: bookmarkKey)
+                sw_set_saves_root(url.path)
+                if scoped { openedURL = url }
+                return url
+            } catch {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                throw error
+            }
+        }
+        try checkDirectory(url)
+        return url
+    }
+
+    func select(_ url: URL, moving: Bool) throws -> Int {
+        let scoped = url.startAccessingSecurityScopedResource()
+        var keepScope = false
+        defer { if scoped && !keepScope { url.stopAccessingSecurityScopedResource() } }
+        try checkDirectory(url)
+        let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        var count = 0
+        if moving {
+            let source = try readyURL()
+            var legacy: [(URL, String)] = []
+            let defaults = UserDefaults.standard
+            let docs = SwitchLibraryStore.docsURL
+            let old = docs.appendingPathComponent("save", isDirectory: true)
+            let tid = "0400486024DEC000"
+            if defaults.string(forKey: "sw.saves.root") == nil,
+               FileManager.default.fileExists(atPath: old.path),
+               !FileManager.default.fileExists(atPath: source.appendingPathComponent(tid).path) {
+                for item in try FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil) {
+                    let name = item.lastPathComponent
+                    if name == "save" || name.hasPrefix("save_") || name.hasPrefix("save-") || name.hasPrefix("save.") {
+                        legacy.append((item, tid + name.dropFirst(4)))
+                    }
+                }
+            }
+            count = try SwitchSaveTransfer.copy(from: source, to: url, legacy: legacy)
+        }
+        var bookmarks = UserDefaults.standard.dictionary(forKey: bookmarkKey) as? [String: Data] ?? [:]
+        bookmarks[url.path] = bookmark
+        UserDefaults.standard.set(bookmarks, forKey: bookmarkKey)
+        sw_set_saves_root(url.path)
+        if let old = openedURL { old.stopAccessingSecurityScopedResource() }
+        openedURL = scoped ? url : nil
+        keepScope = scoped
+        return count
+    }
+}
+
 final class SwitchLibraryStore: ObservableObject {
     @Published var games: [SwitchGamePackage] = []
     @Published var statusBanner: String?
@@ -192,8 +291,7 @@ final class SwitchLibraryStore: ObservableObject {
     }
     static var activeSavesRootURL: URL {
         if let custom = UserDefaults.standard.string(forKey: "sw.saves.root"), !custom.isEmpty {
-            let u = URL(fileURLWithPath: custom, isDirectory: true)
-            if FileManager.default.fileExists(atPath: u.path) { return u }
+            return URL(fileURLWithPath: custom, isDirectory: true)
         }
         return defaultSavesRootURL
     }
@@ -955,47 +1053,6 @@ final class SwitchLibraryStore: ObservableObject {
                 try? fm.copyItem(at: item, to: destItem)
             }
         }
-    }
-
-    // MARK: - Safe Verified Save Directory Move
-
-    /// Safe verified move: copies all files recursively, verifies every file's byte count matches,
-    /// then removes the source only after 100% verification.
-    func safeMoveDirectory(from src: URL, to dst: URL) throws -> Int {
-        let fm = FileManager.default
-        guard src.standardizedFileURL != dst.standardizedFileURL else { return 0 }
-        try fm.createDirectory(at: dst, withIntermediateDirectories: true)
-        guard let enumerator = fm.enumerator(at: src, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]) else {
-            return 0
-        }
-        var copiedPairs: [(URL, URL, Int64)] = []
-        for case let item as URL in enumerator {
-            let rel = item.path.replacingOccurrences(of: src.path + "/", with: "")
-            let target = dst.appendingPathComponent(rel)
-            let vals = try item.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
-            if vals.isDirectory == true {
-                try fm.createDirectory(at: target, withIntermediateDirectories: true)
-            } else {
-                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
-                try fm.copyItem(at: item, to: target)
-                let srcSize = Int64(vals.fileSize ?? 0)
-                copiedPairs.append((item, target, srcSize))
-            }
-        }
-        for (_, target, expectedSize) in copiedPairs {
-            let attrs = try fm.attributesOfItem(atPath: target.path)
-            let actualSize = (attrs[.size] as? NSNumber)?.int64Value ?? -1
-            if actualSize != expectedSize {
-                throw NSError(domain: "SwitchitupStorage", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "Verification failed for \(target.lastPathComponent); original files left untouched."
-                ])
-            }
-        }
-        for (orig, _, _) in copiedPairs {
-            try? fm.removeItem(at: orig)
-        }
-        return copiedPairs.count
     }
 
     // MARK: - Safe Game Move (Internal <-> External, with Free-Space Check, Progress, Cancel & Verification)

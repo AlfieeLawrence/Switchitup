@@ -109,9 +109,7 @@ static NSString *resolve_romfs_for_package(NSString *dataDir, NSString *localDir
 static NSString *resolve_saves_dir(NSString *docs, NSString *tid) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *customRoot = [NSUserDefaults.standardUserDefaults stringForKey:@"sw.saves.root"];
-    NSString *savesBase = (customRoot.length && [fm fileExistsAtPath:customRoot])
-        ? customRoot
-        : [docs stringByAppendingPathComponent:@"Saves"];
+    NSString *savesBase = customRoot.length ? customRoot : [docs stringByAppendingPathComponent:@"Saves"];
     NSString *legacySave = [docs stringByAppendingPathComponent:@"save"];
     NSString *saveDir = tid.length ? [savesBase stringByAppendingPathComponent:tid] : savesBase;
     // Preserve existing legacy Ocarina of Time save in Documents/save/ without moving or deleting it
@@ -272,6 +270,22 @@ int sw_launch_game_package_ex(const char *local_pkg_dir,
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSFileManager *fm = NSFileManager.defaultManager;
 
+    NSString *customSaves = [NSUserDefaults.standardUserDefaults stringForKey:@"sw.saves.root"];
+    BOOL savesIsDirectory = NO;
+    if (customSaves.length && (![fm fileExistsAtPath:customSaves isDirectory:&savesIsDirectory]
+                               || !savesIsDirectory || ![fm isWritableFileAtPath:customSaves])) {
+        pthread_mutex_unlock(&g_sw_mu);
+        set_err(err_out, err_cap, @"The selected saves folder is unavailable or read-only. Reconnect it or choose another folder in Settings.");
+        return 0;
+    }
+    NSString *gameSave = resolve_saves_dir(docs, tid);
+    NSError *saveError = nil;
+    if (![fm createDirectoryAtPath:gameSave withIntermediateDirectories:YES attributes:nil error:&saveError]) {
+        pthread_mutex_unlock(&g_sw_mu);
+        set_err(err_out, err_cap, [NSString stringWithFormat:@"Could not open the saves folder: %@", saveError.localizedDescription]);
+        return 0;
+    }
+
     // Verify external drive is actually reachable before loading dylib
     if (is_external && ![fm fileExistsAtPath:dataPkg]) {
         pthread_mutex_unlock(&g_sw_mu);
@@ -335,8 +349,6 @@ int sw_launch_game_package_ex(const char *local_pkg_dir,
     // 4. Configure RomFS, saves, per-game pipeline cache, shaders, and PSO bundle paths
     setenv("DM_ROMFS", romfs.fileSystemRepresentation, 1);
 
-    NSString *gameSave = resolve_saves_dir(docs, tid);
-    [fm createDirectoryAtPath:gameSave withIntermediateDirectories:YES attributes:nil error:nil];
     setenv("DM_SAVE", gameSave.fileSystemRepresentation, 1);
 
     NSString *cacheDir = resolve_and_migrate_pipeline_cache_dir(docs, tid, is_external ? dataPkg : nil, is_external && cache_on_external);
@@ -407,8 +419,18 @@ void sw_ensure_shared_users_env(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *custom = [NSUserDefaults.standardUserDefaults stringForKey:@"sw.saves.root"];
     NSString *savesRoot = (custom.length > 0) ? custom : [docs stringByAppendingPathComponent:@"Saves"];
-    [fm createDirectoryAtPath:savesRoot withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *sharedUsers = [savesRoot stringByAppendingPathComponent:@"switchitup.users"];
+    setenv("DM_USERS_FILE", sharedUsers.fileSystemRepresentation, 1);
+    BOOL isDirectory = NO;
+    if (custom.length && (![fm fileExistsAtPath:savesRoot isDirectory:&isDirectory] || !isDirectory)) {
+        fprintf(stderr, "[RED] saves: selected folder unavailable: %s\n", savesRoot.fileSystemRepresentation);
+        return;
+    }
+    NSError *error = nil;
+    if (![fm createDirectoryAtPath:savesRoot withIntermediateDirectories:YES attributes:nil error:&error]) {
+        fprintf(stderr, "[RED] saves: cannot open folder: %s\n", error.localizedDescription.UTF8String);
+        return;
+    }
     // One-time migration: if switchitup.users doesn't exist yet, adopt any existing per-game *.users registry.
     if (![fm fileExistsAtPath:sharedUsers]) {
         NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:savesRoot error:nil];
@@ -419,7 +441,6 @@ void sw_ensure_shared_users_env(void) {
             }
         }
     }
-    setenv("DM_USERS_FILE", sharedUsers.fileSystemRepresentation, 1);
     dm_account_users_reload();
 }
 
@@ -429,7 +450,17 @@ void sw_prepare_save_env_for_title(const char *title_id) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *tid = (title_id && *title_id) ? @(title_id) : @"";
     NSString *saveDir = resolve_saves_dir(docs, tid);
-    [fm createDirectoryAtPath:saveDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *custom = [NSUserDefaults.standardUserDefaults stringForKey:@"sw.saves.root"];
+    BOOL isDirectory = NO;
+    if (custom.length && (![fm fileExistsAtPath:custom isDirectory:&isDirectory] || !isDirectory)) {
+        fprintf(stderr, "[RED] saves: selected folder unavailable: %s\n", custom.fileSystemRepresentation);
+        return;
+    }
+    NSError *error = nil;
+    if (![fm createDirectoryAtPath:saveDir withIntermediateDirectories:YES attributes:nil error:&error]) {
+        fprintf(stderr, "[RED] saves: cannot prepare folder: %s\n", error.localizedDescription.UTF8String);
+        return;
+    }
     setenv("DM_SAVE", saveDir.fileSystemRepresentation, 1);
     sw_ensure_shared_users_env();
 }

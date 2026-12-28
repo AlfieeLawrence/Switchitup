@@ -88,6 +88,10 @@ Switchitup supports playing converted `.swpkg` games directly from external USB-
 6. **Moving games safely:** Open any game's page and select **Move Game to External Drive…** or **Move Game to iPad Storage…** to copy with free-space checks, live progress, cancellation (**B**), and full file verification before removing the original — while preserving saves and pipeline caches.
 7. **Removing or disconnecting:** Removing an external game from your library never deletes files on the external drive or your saves. If the drive is unplugged, the game remains listed with a **Disconnected** badge until you plug it back in (or use **Reconnect External Folder…**).
 
+### Changing the saves folder
+
+Close any suspended game first. In **Settings → Saves & Storage Location**, **Choose Saves Folder…** switches to the selected folder without copying existing saves. **Safely Move Saves…** copies all users' saves and the shared user registry to an empty folder, verifies their contents, and keeps the original as a backup. Reconnect the selected drive if it is unavailable; games will not start with a different saves folder silently.
+
 ---
 
 ## Local Network Play

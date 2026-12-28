@@ -67,6 +67,7 @@ struct SwitchitupRootView: View {
     @State private var pickingAmiiboBin = false
     @State private var pickingSavesFolder = false
     @State private var pickingMoveSavesFolder = false
+    @State private var movingSaves = false
     @State private var storageBanner: String?
     @State private var showPowerMenu: Bool = false
     @State private var launchError: String?
@@ -94,7 +95,7 @@ struct SwitchitupRootView: View {
 
     private var hasModalOverlay: Bool {
         showPowerMenu || userPickerPkg != nil || editingPadStyle != nil || showMenuKeyboard
-            || showImportChoice || showIconSourceChoice || showConfirmDialog || library.moveProgress.active || launchError != nil
+            || showImportChoice || showIconSourceChoice || showConfirmDialog || library.moveProgress.active || movingSaves || launchError != nil
     }
 
     private var activeSuspendedTitleID: String? {
@@ -148,6 +149,11 @@ struct SwitchitupRootView: View {
                     onCancel: { userPickerPkg = nil },
                     onStart: { primarySlot, coopSlot in
                         userPickerPkg = nil
+                        do { _ = try SwitchSaveLocation.shared.readyURL() }
+                        catch {
+                            launchError = "Saves are unavailable: \(error.localizedDescription)"
+                            return
+                        }
                         SwitchUserProfileStore.shared.activeUserSlot = primarySlot
                         sw_prepare_save_env_for_title(pkg.titleID)
                         sw_set_selected_users(Int32(primarySlot + 1), Int32(coopSlot >= 0 ? coopSlot + 1 : 0))
@@ -155,6 +161,14 @@ struct SwitchitupRootView: View {
                     }
                 )
                 .transition(.opacity)
+            }
+            if movingSaves {
+                ZStack {
+                    Color.black.opacity(0.4).ignoresSafeArea()
+                    ProgressView("Copying and verifying saves…")
+                        .padding(24)
+                        .background(SwitchTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+                }
             }
             if showPowerMenu {
                 SwitchPowerMenuOverlay(
@@ -296,7 +310,13 @@ struct SwitchitupRootView: View {
         .tint(SwitchTheme.cyan)
         .onAppear {
             let _ = userProfiles.revision
-            sw_ensure_shared_users_env()
+            do {
+                _ = try SwitchSaveLocation.shared.readyURL()
+                sw_ensure_shared_users_env()
+            } catch {
+                storageBanner = "Saves are unavailable: \(error.localizedDescription)"
+                library.statusBanner = storageBanner
+            }
             SwitchTheme.applyWindowTheme(themeMode)
             library.reload()
             amiibo.reload()
@@ -452,20 +472,34 @@ struct SwitchitupRootView: View {
                     screen = .game(refreshed)
                 }
             }
-        } else if wasSaves {
-            _ = url.startAccessingSecurityScopedResource()
-            sw_set_saves_root(url.path)
-            sw_ensure_shared_users_env()
-            storageBanner = "Saves location updated to: \(url.lastPathComponent)"
-        } else if wasMoveSaves {
-            _ = url.startAccessingSecurityScopedResource()
-            do {
-                let n = try library.safeMoveDirectory(from: SwitchLibraryStore.activeSavesRootURL, to: url)
-                sw_set_saves_root(url.path)
-                sw_ensure_shared_users_env()
-                storageBanner = "Safely moved & verified \(n) save file(s) to \(url.lastPathComponent)."
-            } catch {
-                storageBanner = "Safe move aborted (original saves untouched): \(error.localizedDescription)"
+        } else if wasSaves || wasMoveSaves {
+            guard sw_active_title_id(nil, 0) == 0 else {
+                storageBanner = "Close the suspended game before changing the saves location."
+                return
+            }
+            if wasMoveSaves {
+                movingSaves = true
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = Result { try SwitchSaveLocation.shared.select(url, moving: true) }
+                    DispatchQueue.main.async {
+                        movingSaves = false
+                        switch result {
+                        case .success(let n):
+                            sw_ensure_shared_users_env()
+                            storageBanner = "Copied and verified \(n) save file(s) to \(url.lastPathComponent). The original saves remain as a backup."
+                        case .failure(let error):
+                            storageBanner = "Saves location unchanged; the destination may contain a partial copy: \(error.localizedDescription)"
+                        }
+                    }
+                }
+            } else {
+                do {
+                    _ = try SwitchSaveLocation.shared.select(url, moving: false)
+                    sw_ensure_shared_users_env()
+                    storageBanner = "Saves location changed to \(url.lastPathComponent). Existing saves were not moved."
+                } catch {
+                    storageBanner = "Saves location unchanged: \(error.localizedDescription)"
+                }
             }
         } else if wasAmiibo {
             for u in urls { amiibo.importBin(from: u) }
@@ -1203,6 +1237,8 @@ struct SwitchitupRootView: View {
 
     private func requestPlayOrResume(_ pkg: SwitchGamePackage) {
         if activeSuspendedTitleID == pkg.titleID {
+            do { _ = try SwitchSaveLocation.shared.readyURL() }
+            catch { launchError = "Saves are unavailable: \(error.localizedDescription)"; return }
             launchOrResume(pkg)
             return
         }
@@ -1224,6 +1260,12 @@ struct SwitchitupRootView: View {
                 }
             }
             showConfirmDialog = true
+            return
+        }
+        do {
+            _ = try SwitchSaveLocation.shared.readyURL()
+        } catch {
+            launchError = "Saves are unavailable: \(error.localizedDescription)"
             return
         }
         if pkg.isExternal {
@@ -1308,6 +1350,8 @@ struct SwitchitupRootView: View {
     }
 
     private func launchOrResume(_ pkg: SwitchGamePackage) {
+        do { _ = try SwitchSaveLocation.shared.readyURL() }
+        catch { launchError = "Saves are unavailable: \(error.localizedDescription)"; return }
         library.recordGamePlayed(pkg.titleID)
         let prefs = SwitchGamePrefs.load(for: pkg.titleID)
         prefs.applyToEnvironment(applyNetwork: activeSuspendedTitleID != pkg.titleID)
@@ -1391,8 +1435,20 @@ struct SwitchitupRootView: View {
             },
             onPickPackage: { pickingPackageFolder = true },
             onAddExternalPackage: { pickingExternalPackageFolder = true },
-            onChooseSavesFolder: { pickingSavesFolder = true },
-            onMoveSavesFolder: { pickingMoveSavesFolder = true },
+            onChooseSavesFolder: {
+                if sw_active_title_id(nil, 0) != 0 {
+                    storageBanner = "Close the suspended game before changing the saves location."
+                } else {
+                    pickingSavesFolder = true
+                }
+            },
+            onMoveSavesFolder: {
+                if sw_active_title_id(nil, 0) != 0 {
+                    storageBanner = "Close the suspended game before changing the saves location."
+                } else {
+                    pickingMoveSavesFolder = true
+                }
+            },
             isAppFrameworksWritable: library.isAppFrameworksWritable,
             gamesNeedingBundleStageCount: library.gamesNeedingBundleStageCount,
             onStageAllForFlekDeck: {
@@ -2672,6 +2728,14 @@ private struct SwitchSettingsPane: View {
     }
 
     private func refreshUsersData() {
+        do {
+            _ = try SwitchSaveLocation.shared.readyURL()
+        } catch {
+            settingsUsers = []
+            userSaves = []
+            usersBanner = "Saves are unavailable: \(error.localizedDescription)"
+            return
+        }
         sw_ensure_shared_users_env()
         let list = AccountUsers.list().users
         settingsUsers = list
@@ -2682,6 +2746,8 @@ private struct SwitchSettingsPane: View {
     }
 
     private func promptRenameSelectedUser() {
+        do { _ = try SwitchSaveLocation.shared.readyURL() }
+        catch { usersBanner = "Saves are unavailable: \(error.localizedDescription)"; return }
         let slot = selectedUserSlot
         let current = settingsUsers.first(where: { $0.slot == slot })?.name ?? ""
         onOpenKeyboard(
@@ -2690,6 +2756,8 @@ private struct SwitchSettingsPane: View {
             "Nickname",
             current
         ) { newName in
+            do { _ = try SwitchSaveLocation.shared.readyURL() }
+            catch { usersBanner = "Saves are unavailable: \(error.localizedDescription)"; return }
             let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 usersBanner = "Nickname cannot be empty."
@@ -2705,6 +2773,8 @@ private struct SwitchSettingsPane: View {
     }
 
     private func promptAddNewUser() {
+        do { _ = try SwitchSaveLocation.shared.readyURL() }
+        catch { usersBanner = "Saves are unavailable: \(error.localizedDescription)"; return }
         guard settingsUsers.count < AccountUsers.maxUsers else {
             usersBanner = "Maximum of 8 users reached."
             return
@@ -2715,6 +2785,8 @@ private struct SwitchSettingsPane: View {
             "Nickname",
             ""
         ) { newName in
+            do { _ = try SwitchSaveLocation.shared.readyURL() }
+            catch { usersBanner = "Saves are unavailable: \(error.localizedDescription)"; return }
             let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
             if let slot = AccountUsers.addUser(name: trimmed.isEmpty ? nil : trimmed) {
                 selectedUserSlot = slot
@@ -3008,7 +3080,7 @@ private struct SwitchSettingsPane: View {
             .buttonStyle(.plain)
             .id("srow_1")
 
-            Text("Safe Move copies every save file to the new folder, verifies exact file sizes match, and only removes the original copy once 100% verified.")
+            Text("Choose changes the location without moving saves. Safe Move copies and checks every file into an empty folder, then uses it for future saves. The original remains as a backup.")
                 .font(.caption).foregroundStyle(SwitchTheme.muted)
 
             Divider()
