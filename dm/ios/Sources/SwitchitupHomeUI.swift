@@ -88,6 +88,7 @@ struct SwitchitupRootView: View {
     @State private var kbdSecure = false
     @State private var kbdOnDone: ((String) -> Void)? = nil
     @State private var showMenuKeyboard: Bool = false
+    @State private var iconTick: Int = 0   // bumped when the background icon prewarm lands, so tiles re-render with decoded art
 
     private var pickingPackageFolder: Bool {
         packagePicker.isPresented && packagePicker.request?.purpose == .importToIPad
@@ -352,6 +353,8 @@ struct SwitchitupRootView: View {
             SwitchTheme.applyWindowTheme(themeMode)
             library.reload()
             amiibo.reload()
+            // Icons decode off the main thread; tiles draw fallback art first and swap in when this lands.
+            SwitchIconCache.shared.prewarm(library.games.map { $0.iconURL }) { iconTick &+= 1 }
             controllers.startObserving()
             pad.start()
             refreshMemoryOnce()
@@ -665,7 +668,8 @@ struct SwitchitupRootView: View {
     // MARK: - Home Screen Library (Carousel + Pure-Icon Dock)
 
     private var homeCarouselView: some View {
-        ZStack(alignment: .bottom) {
+        let _ = iconTick   // re-render tiles once the background icon prewarm has filled the cache
+        return ZStack(alignment: .bottom) {
         ScrollView(.vertical, showsIndicators: false) {
         VStack(spacing: 16) {
             Color.clear.frame(height: 22)
