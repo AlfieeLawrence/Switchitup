@@ -445,13 +445,24 @@ void guest_gate_stack(int own_stack);   // thread.c: the thread's gate slot and 
 // whatever its priority, and the performance controller keeps all of them on fast cores at high clocks. Bands: priority <= e1 (the main thread is 44) user-interactive, <= e2 user-initiated,
 // above that utility; DM_QOS_EDGES=e1,e2 moves them (default 44,59). Read once in svc_thread_main_init, before any other guest thread exists
 static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59;
+static _Atomic int g_qos_suspend;   // app suspended to the home UI: every guest thread drops to utility QoS so the menus keep the fast cores (front_ios.m return_to_menu)
 static void qos_map_init(void) {
     const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"); g_qos_map = e && atoi(e);
     if (d) sscanf(d, "%d,%d", &g_qos_e1, &g_qos_e2);
     if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (≤%d interactive, ≤%d user-initiated, the rest utility)", g_qos_e1, g_qos_e2);
 }
 int dm_qos_map_on(void) { return g_qos_map; }
+// iOS suspend (front_ios_return_to_menu / resume_game): guest threads that keep running until they block would otherwise stay at user-interactive beside the home UI.
+// Each live thread re-reads prio_qos at its next SVC entry (thr_svc_enter's qos_pending path); threads blocked in a wait apply it when they next run.
+void dm_guest_qos_suspend(int on) {
+    atomic_store_explicit(&g_qos_suspend, on, memory_order_relaxed);
+    g_lock();
+    for (thr_t *t = g_all; t; t = t->all)
+        if (t->started && !t->exited) atomic_store_explicit(&t->qos_pending, 1, memory_order_relaxed);
+    g_unlock();
+}
 static qos_class_t prio_qos(int prio) {
+    if (atomic_load_explicit(&g_qos_suspend, memory_order_relaxed)) return QOS_CLASS_UTILITY;
     if (!g_qos_map) return QOS_CLASS_USER_INTERACTIVE;
     return prio <= g_qos_e1 ? QOS_CLASS_USER_INTERACTIVE : prio <= g_qos_e2 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
 }

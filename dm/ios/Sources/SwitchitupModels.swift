@@ -664,21 +664,33 @@ final class SwitchLibraryStore: ObservableObject {
 
     // MARK: - Per-User Save Inspector
 
-    func savesForUser(slot: Int) throws -> [SwitchUserSaveEntry] {
-        var active = [CChar](repeating: 0, count: 64)
-        let activeID = sw_active_title_id(&active, active.count) != 0 ? String(cString: active) : nil
+    /// The inventory scan walks every save folder recursively — too slow for the main
+    /// thread when a game has thousands of save files, so it runs on a background queue
+    /// and delivers on the main queue.
+    func savesForUser(slot: Int, completion: @escaping (Result<[SwitchUserSaveEntry], Error>) -> Void) {
+        let gamesSnapshot = games
         let includeLegacy = UserDefaults.standard.string(forKey: "sw.saves.root")?.isEmpty != false
-        let entries = try SwitchSaveInventory.scan(root: Self.activeSavesRootURL, documents: Self.docsURL,
-                                                   includeLegacy: includeLegacy, slot: slot, activeTitleID: activeID)
-        let out = entries.map { entry in
-            let matched = games.first(where: { $0.titleID.caseInsensitiveCompare(entry.titleID) == .orderedSame })
-            return SwitchUserSaveEntry(titleID: entry.titleID, folderName: entry.url.lastPathComponent,
-                                       gameName: matched?.name ?? entry.titleID, iconURL: matched?.iconURL,
-                                       directoryURL: entry.url, shared: entry.shared, pending: entry.pending,
-                                       sizeBytes: entry.sizeBytes, fileCount: entry.fileCount,
-                                       modifiedDate: entry.modifiedDate)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var active = [CChar](repeating: 0, count: 64)
+            let activeID = sw_active_title_id(&active, active.count) != 0 ? String(cString: active) : nil
+            let result: Result<[SwitchUserSaveEntry], Error>
+            do {
+                let entries = try SwitchSaveInventory.scan(root: Self.activeSavesRootURL, documents: Self.docsURL,
+                                                           includeLegacy: includeLegacy, slot: slot, activeTitleID: activeID)
+                let out = entries.map { entry in
+                    let matched = gamesSnapshot.first(where: { $0.titleID.caseInsensitiveCompare(entry.titleID) == .orderedSame })
+                    return SwitchUserSaveEntry(titleID: entry.titleID, folderName: entry.url.lastPathComponent,
+                                               gameName: matched?.name ?? entry.titleID, iconURL: matched?.iconURL,
+                                               directoryURL: entry.url, shared: entry.shared, pending: entry.pending,
+                                               sizeBytes: entry.sizeBytes, fileCount: entry.fileCount,
+                                               modifiedDate: entry.modifiedDate)
+                }.sorted { ($0.modifiedDate ?? .distantPast) > ($1.modifiedDate ?? .distantPast) }
+                result = .success(out)
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async { completion(result) }
         }
-        return out.sorted { ($0.modifiedDate ?? .distantPast) > ($1.modifiedDate ?? .distantPast) }
     }
 
     func linkExternalPackageFolder(from pickedURL: URL) {

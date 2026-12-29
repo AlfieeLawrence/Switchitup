@@ -1615,6 +1615,7 @@ void front_ios_return_to_menu(void) {
     // Drain GPU & park render threads first, then immediately trim reclaimable Metal caches/heaps/textures.
     dm_gfx_suspend(1);
     dm_gfx_suspend_memtrim();
+    dm_guest_qos_suspend(1);   // guest threads still running until they block drop to utility QoS: the home UI keeps the fast cores
     g_root.game.hidden = YES;
     g_root.pad.hidden = YES;
     g_root.fps.hidden = YES;
@@ -1653,6 +1654,7 @@ void front_ios_resume_game(void) {
     const char *rt = getenv("DM_ROTATION"); if (rt) dm_setting_live("DM_ROTATION", rt);
     g_root.game.hidden = NO;
     g_root.pad.hidden = NO;
+    dm_guest_qos_suspend(0);   // guest threads restore their usual QoS at their next SVC
     dm_gfx_suspend(0);
     guest_clock_freeze_for(1, 0);
     front_ios_audio_session();

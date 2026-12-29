@@ -2848,11 +2848,15 @@ private struct SwitchSettingsPane: View {
     }
 
     private func refreshSelectedUserSaves() {
-        do {
-            userSaves = try library.savesForUser(slot: selectedUserSlot)
-        } catch {
-            userSaves = []
-            usersBanner = "Could not read save data: \(error.localizedDescription)"
+        let slot = selectedUserSlot
+        library.savesForUser(slot: slot) { result in
+            guard slot == self.selectedUserSlot else { return }
+            switch result {
+            case .success(let saves): userSaves = saves
+            case .failure(let error):
+                userSaves = []
+                usersBanner = "Could not read save data: \(error.localizedDescription)"
+            }
         }
     }
 
