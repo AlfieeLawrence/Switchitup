@@ -32,15 +32,27 @@ def _locate_mkw_frame_interval(module):
             if br_cbnz is None:
                 continue
             fixed = site + 4 + br_cbnz[1]
-            # Validate fixed-mode block: sub w9, w8, #1; cmp w9, #2; b.lo interval
-            if not (fn_start <= fixed <= fn_end - 12
+            interval = None
+            # Validate the fixed-mode block. 1.8.0's codegen: sub w9, w8, #1; cmp w9, #2; b.lo interval.
+            # v0's codegen (SDK 19.3.3) compares the mode directly: cmp w8, #1; b.eq interval; cmp w8, #2; b.eq interval; both modes store w8 = the mode as the interval
+            if (fn_start <= fixed <= fn_end - 12
                     and img[fixed:fixed + 8] == bytes.fromhex('090500513f090071')):
+                w_blo = struct.unpack_from('<I', img, fixed + 8)[0]
+                br_blo = _relative(w_blo)
+                if (w_blo & 0xff00001f) == 0x54000003 and br_blo is not None:  # b.lo
+                    interval = fixed + 8 + br_blo[1]
+            if interval is None and fn_start <= fixed <= fn_end - 16 \
+                    and img[fixed:fixed + 4] == bytes.fromhex('1f050071') \
+                    and img[fixed + 8:fixed + 12] == bytes.fromhex('1f090071'):
+                w1 = struct.unpack_from('<I', img, fixed + 4)[0]
+                w2 = struct.unpack_from('<I', img, fixed + 12)[0]
+                br1, br2 = _relative(w1), _relative(w2)
+                if (w1 & 0xff00001f) == 0x54000000 and (w2 & 0xff00001f) == 0x54000000 \
+                        and br1 is not None and br2 is not None \
+                        and fixed + 4 + br1[1] == fixed + 12 + br2[1]:
+                    interval = fixed + 4 + br1[1]
+            if interval is None:
                 continue
-            w_blo = struct.unpack_from('<I', img, fixed + 8)[0]
-            br_blo = _relative(w_blo)
-            if (w_blo & 0xff00001f) != 0x54000003 or br_blo is None:  # b.lo
-                continue
-            interval = fixed + 8 + br_blo[1]
             if not (site < interval <= fn_end - 4
                     and img[interval - 4:interval + 4] == mov_w8_1 + str_interval):
                 continue

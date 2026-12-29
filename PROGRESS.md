@@ -68,3 +68,11 @@ App container: `/Documents/Data/Application/9A417FC8-329C-4F1E-A838-06F7D31D77F6
 - Joy-Con split-stick and amiibo wheel testing.
 - Optional .p12 signing and refresh; GitHub Releases + Actions CI.
 - Undiagnosed: shader prep repeating (see checklist 5).
+
+## 2026-12-29 — test18 diagnostics + MK World repack
+
+- iPad diagnostic session (env.txt: DM_MEMSTAT/DM_THRCPU/DM_NVN_GPUPROF/DM_NVN_CMDSTAT) over a MK World session: logs in `C:\Users\alfie\sw-logs\test18-diag\` on the PC (log.txt ~300 MB, memstat.tsv, thrcpu.tsv, memstat.tsv.regions).
+- Findings: RAM limiter WAS active (DM_RAM_LIMIT_MB=2048 → guest room 11.97→2.00 GB, 223k guest-file page-ins = thrash; user kept 2 GB to verify limiters). FPS cap could not apply: packed v0 had no frame step. In-race longframes are submit+present CPU-bound (20–30 ms typical, GPU only ~6–13 ms); spikes are pipeline/texture misses (118 pipelines + 181 MB uploads in one frame).
+- Root cause of missing frame step: `MATCH_FRAME_STEP`'s `_locate_mkw_frame_interval` only accepted 1.8.0's `sub/cmp/b.lo` fixed-mode shape; v0 (SDK 19.3.3) compiles it as `cmp w8,#1`/`cmp w8,#2` + `b.eq` to the shared interval store. Pack log showed `[RED] frame step ... skipped: expected 1 frame-interval selector, found 0`. Fixed in `dm/games/0400C3F00006E000/patches.py` (both shapes accepted); verified match at main+0x3a9e28, at=0xa0, interval=0x13c.
+- Repacked v0 → `D:\mkw-repack\0400C3F00006E000.swpkg` (24 GB, `FPS_STATE_OFF 0x3414000`, `STEP_MAX 2`). Old package kept at `D:\0400C3F00006E000.swpkg`. NOTE: pack_swpkg codesign fails on drvfs (/mnt/d) — pack to WSL home then copy.
+- Next iPad test: install repacked swpkg, set FPS target 30 + RAM limit 2 GB, race; pull logs again — expect "frame step ... capped at 30 fps" and compare longframe submit times.
