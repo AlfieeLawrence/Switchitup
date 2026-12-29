@@ -76,3 +76,21 @@ App container: `/Documents/Data/Application/9A417FC8-329C-4F1E-A838-06F7D31D77F6
 - Root cause of missing frame step: `MATCH_FRAME_STEP`'s `_locate_mkw_frame_interval` only accepted 1.8.0's `sub/cmp/b.lo` fixed-mode shape; v0 (SDK 19.3.3) compiles it as `cmp w8,#1`/`cmp w8,#2` + `b.eq` to the shared interval store. Pack log showed `[RED] frame step ... skipped: expected 1 frame-interval selector, found 0`. Fixed in `dm/games/0400C3F00006E000/patches.py` (both shapes accepted); verified match at main+0x3a9e28, at=0xa0, interval=0x13c.
 - Repacked v0 → `D:\mkw-repack\0400C3F00006E000.swpkg` (24 GB, `FPS_STATE_OFF 0x3414000`, `STEP_MAX 2`). Old package kept at `D:\0400C3F00006E000.swpkg`. NOTE: pack_swpkg codesign fails on drvfs (/mnt/d) — pack to WSL home then copy.
 - Next iPad test: install repacked swpkg, set FPS target 30 + RAM limit 2 GB, race; pull logs again — expect "frame step ... capped at 30 fps" and compare longframe submit times.
+
+## 2026-12-29 (overnight) — MK World deep-dive, no test19 code change
+
+Continued the autonomous perf pass after the repack. Findings from the pulled diagnostics and a read of the NVN replay path:
+
+- **Frame-step path verified end-to-end**: repacked v0 `main.fixups.tsv` carries `FPS_STATE_OFF 0x3414000` + `STEP_MAX 2`; `loader.c install_fps_state` → `dm_fps_state_apply` → `nvn_fstep_target_put` writes target fps; the MKW stub (patches.py `frame_step`) reads `[x16]` target, `[x16+0x20]` step, caps at 2 vsyncs. With the state page present, `fps_present_cap` uses `fps_step_cap` regardless of display mode — the 30 fps setting will apply on the repacked package.
+- **Where the frame time actually goes (MKW v0 race, ~frames 40k)**: canonical op stats show ~19k recorded ops/frame — ~5,000 `BIND_TEX1`, ~2,500 `OPC_UBO`, ~1,400 `OPC_STATE8`, ~900 `OPC_BUFS`, ~800 `BIND_PROGRAM`, ~500-700 instanced draws. Queue replay measured ~5–7 ms CPU/frame on the replay thread; `submit+present` on the game thread is 20–30 ms while GPU is only ~6–13 ms — i.e. the frame is paced by the submit/present wait chain (backpressure + vblank), not raw GPU or replay throughput. The 25–33 ms typical frames ≈ 30–40 fps effective.
+- **Content-load spikes confirmed**: single frames with 118 new PSOs + 893 texture uploads (181.8 MB) — the "quality shift when using items" is pipeline/texture misses, partially mitigated already by PSO prebuild/prefetch (`shader_prefetch_rest`, `pso_predict_rest`) but cold content still stalls.
+- **Replay path already heavily optimised**: every state op dedups (`state_ne`/`memcmp` guards in `state_bind_*`), compact records expand once, prescans (`fsm_plan`, ixc/wide/TRST) are bounded and conditional. No safe blind win found that justifies an untested change to `nvn_mtl.m` — a test19 identical to test18 was not built.
+- **In-game image quality for MKW**: the frame-step state page has a render-scale slot (+0x10, written by `dm_fps_state_apply`) but the MKW stub does not read it — wiring dynamic resolution needs the same RE work as the frame-step locator (find where the game picks its dynamic-res factor). Open.
+- **RAM limit**: verified working (2 GB clamp + page-in churn). Recommend retest at off/6 GB — 2 GB forces guest-file thrash which itself causes stutter.
+
+### Next iPad session checklist
+
+1. Install repacked `D:\0400C3F00006E000.swpkg` (v0, has frame step) — keep test18 IPA.
+2. Before launching, update `env.txt` in the app container to add `DM_NVN_CPUPROF=1` (replay-thread CPU phase profile → `[cpuprof]` lines in log.txt) so we can see where the ~6 ms replay CPU goes; keep DM_MEMSTAT/DM_THRCPU, can drop DM_NVN_GPUPROF to `every:1200` to halve noise.
+3. Settings: Frame rate 30, RAM limit off or 6144 MB (NOT 2048 — that thrashes).
+4. Race 1–2 at 150cc, use items, plug in, pull logs. Expect `frame step ... capped at 30 fps` in log.txt.
