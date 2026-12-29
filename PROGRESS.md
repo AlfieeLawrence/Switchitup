@@ -105,3 +105,12 @@ Continued the autonomous perf pass after the repack. Findings from the pulled di
 - **Suspend lag fix**: every guest thread ran at `QOS_CLASS_USER_INTERACTIVE` (DM_QOS_MAP off by default) and kept running until it blocked after suspend — competing with the home UI. New `dm_guest_qos_suspend(on)` (hle_thread.c): on suspend all live guest threads get `qos_pending` and drop to `QOS_CLASS_UTILITY` at their next SVC (`prio_qos` honours `g_qos_suspend`); resume restores. Wired in `front_ios_return_to_menu` / `front_ios_resume_game`.
 - test19 IPA built (SHA-256 `de152a9cd946cb899c814f465053cca73d801483d82fb907465410c2169d8e43`), in Downloads.
 - Open: game delete exists as "Remove from Library" in the game detail action list (external = unlists only; the drive is read-only so file deletion is impossible anyway). MKW opening cost = shader archive open ~1.1 s + romfs mount + guest-file page-ins; upscaling can't help a CPU-bound submit path — keep Standard/Game's own.
+
+## 2026-12-29 — test20: guest threads park at SVC entry while suspended
+
+- User feedback on test19-era behaviour: settings open still lagged, suspended-game menu browsing lagged, asked for real suspend (free CPU/RAM like iOS background apps).
+- `dm_guest_qos_suspend` extended: besides dropping guest threads to `QOS_CLASS_UTILITY`, `thr_svc_enter` now parks any guest thread that reaches an SVC while `g_qos_suspend` holds — it waits inside the gate before the call runs, broadcast on resume (`g_park_mu`/`g_park_cv`). Threads that never SVC keep running at utility QoS. No g_lock held at the park point; save flush is file-only so nothing host-side waits on a parked thread.
+- Game Mode: `LSSupportsGameMode: true` already in `dm/ios/project.yml`; iOS Game Mode activates per-app in iPad Settings/Control Center — if the perf HUD still says off, check the iPad's Game Mode setting for Switchitup inside FlekDeck.
+- Honest limits: guest RAM (~3.6 GB resident) stays mapped for fast resume — releasing it needs guest-file page reclamation, not done (risky blind). iOS compresses/jetsam-manages under pressure; `dm_gfx_suspend_memtrim` already runs.
+- test20 IPA built (SHA-256 `e7dd96283c70c8a01a38a6169ebaa107f6f8030611e9cc28c60f558dd767d8b7`), in Downloads. Supersedes test19 (same + park).
+- Full UI redesign / controller-usability audit: noted as follow-up, not done — too large to do safely in one pass; concrete perf fixes shipped instead.
