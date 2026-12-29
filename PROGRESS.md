@@ -94,3 +94,14 @@ Continued the autonomous perf pass after the repack. Findings from the pulled di
 2. Before launching, update `env.txt` in the app container to add `DM_NVN_CPUPROF=1` (replay-thread CPU phase profile → `[cpuprof]` lines in log.txt) so we can see where the ~6 ms replay CPU goes; keep DM_MEMSTAT/DM_THRCPU, can drop DM_NVN_GPUPROF to `every:1200` to halve noise.
 3. Settings: Frame rate 30, RAM limit off or 6144 MB (NOT 2048 — that thrashes).
 4. Race 1–2 at 150cc, use items, plug in, pull logs. Expect `frame step ... capped at 30 fps` in log.txt.
+
+## 2026-12-29 — test19: settings scan off-main, guest QoS drop on suspend
+
+- MKW session logs (repacked swpkg + test18): **frame step works** — `frame step ... capped at 30 fps`, game time 1.000 of real time in menus. The jump to 60 the user saw is by design: `frame step cap 30 → 60 fps ... (a movie of 60 pictures a second)` — in-game movies lift the cap. User set 40 → clamped to 30 (`whole vsyncs only, no FRAME_STEP_120 stub`).
+- RAM limiter confirmed at 6.5 GB (`11.95 → 6.50 GB`); still 775k guest-file page-ins over ~14 min.
+- Pipeline cache: external `switchitup_cache` on the drive failed — LiveFiles mounts it **read-only** — falls back to iPad `Documents/PipelineCache/<tid>` (MKW archive 3.6 GB, opened in 1.1 s). iPad default is correct; the per-game "cache on drive" toggle can't work on this drive.
+- Longframes still CPU-bound: submit+present 57–67 ms spikes vs GPU ~15 ms.
+- **Settings lag fix**: `SwitchLibraryStore.savesForUser` ran `SwitchSaveInventory.scan` — a recursive walk of every save file — synchronously on the main thread every time Settings opened. Now async (background scan, main-queue delivery); `SwitchitupHomeUI.refreshSelectedUserSaves` uses the completion form.
+- **Suspend lag fix**: every guest thread ran at `QOS_CLASS_USER_INTERACTIVE` (DM_QOS_MAP off by default) and kept running until it blocked after suspend — competing with the home UI. New `dm_guest_qos_suspend(on)` (hle_thread.c): on suspend all live guest threads get `qos_pending` and drop to `QOS_CLASS_UTILITY` at their next SVC (`prio_qos` honours `g_qos_suspend`); resume restores. Wired in `front_ios_return_to_menu` / `front_ios_resume_game`.
+- test19 IPA built (SHA-256 `de152a9cd946cb899c814f465053cca73d801483d82fb907465410c2169d8e43`), in Downloads.
+- Open: game delete exists as "Remove from Library" in the game detail action list (external = unlists only; the drive is read-only so file deletion is impossible anyway). MKW opening cost = shader archive open ~1.1 s + romfs mount + guest-file page-ins; upscaling can't help a CPU-bound submit path — keep Standard/Game's own.
