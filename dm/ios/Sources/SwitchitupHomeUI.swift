@@ -1441,6 +1441,23 @@ struct SwitchitupRootView: View {
         }
     }
 
+    /// Signs the local code/game.dylib with the imported certificate when one is
+    /// present and the copy is not already signed for it, so launching a newly
+    /// added game does not require a manual Force Sign step. Signing failures are
+    /// diagnostic-only: the launch error path still reports the real problem.
+    private func autoSignGameCodeIfNeeded(_ pkg: SwitchGamePackage, localDir: URL) {
+        guard !pkg.isLegacyEmbedded, sw_signer_has_certificate() else { return }
+        let dylib = localDir.appendingPathComponent("code/game.dylib")
+        guard FileManager.default.fileExists(atPath: dylib.path),
+              !sw_signer_is_signed_for_current_cert(dylib.path, pkg.titleID) else { return }
+        var errBuf = [CChar](repeating: 0, count: 512)
+        if sw_signer_sign_dylib(dylib.path, pkg.titleID, &errBuf, errBuf.count) != 0 {
+            library.statusBanner = "Signed \(pkg.name) game code."
+        } else {
+            SwitchDiagnostics.record("Auto sign failed for \(pkg.titleID): \(String(cString: errBuf))")
+        }
+    }
+
     private func launchOrResume(_ pkg: SwitchGamePackage) {
         let title = pkg.titleID.uppercased()
         let validTitle = title.count == 16 && title.unicodeScalars.allSatisfy {
@@ -1483,6 +1500,8 @@ struct SwitchitupRootView: View {
             localDir = pkg.directoryURL
             dataDir = pkg.directoryURL
         }
+
+        autoSignGameCodeIfNeeded(pkg, localDir: localDir)
 
         // Release all UI resources before handing control to the game
         pad.stop()
