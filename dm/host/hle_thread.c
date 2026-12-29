@@ -445,7 +445,9 @@ void guest_gate_stack(int own_stack);   // thread.c: the thread's gate slot and 
 // whatever its priority, and the performance controller keeps all of them on fast cores at high clocks. Bands: priority <= e1 (the main thread is 44) user-interactive, <= e2 user-initiated,
 // above that utility; DM_QOS_EDGES=e1,e2 moves them (default 44,59). Read once in svc_thread_main_init, before any other guest thread exists
 static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59;
-static _Atomic int g_qos_suspend;   // app suspended to the home UI: every guest thread drops to utility QoS so the menus keep the fast cores (front_ios.m return_to_menu)
+static _Atomic int g_qos_suspend;   // app suspended to the home UI: guest threads drop to utility QoS and park at their next SVC until resume (front_ios.m return_to_menu)
+static pthread_mutex_t g_park_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_park_cv = PTHREAD_COND_INITIALIZER;
 static void qos_map_init(void) {
     const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"); g_qos_map = e && atoi(e);
     if (d) sscanf(d, "%d,%d", &g_qos_e1, &g_qos_e2);
@@ -456,6 +458,7 @@ int dm_qos_map_on(void) { return g_qos_map; }
 // Each live thread re-reads prio_qos at its next SVC entry (thr_svc_enter's qos_pending path); threads blocked in a wait apply it when they next run.
 void dm_guest_qos_suspend(int on) {
     atomic_store_explicit(&g_qos_suspend, on, memory_order_relaxed);
+    if (!on) { pthread_mutex_lock(&g_park_mu); pthread_cond_broadcast(&g_park_cv); pthread_mutex_unlock(&g_park_mu); }
     g_lock();
     for (thr_t *t = g_all; t; t = t->all)
         if (t->started && !t->exited) atomic_store_explicit(&t->qos_pending, 1, memory_order_relaxed);
@@ -577,6 +580,13 @@ static void on_pause_sig(int sig, siginfo_t *si, void *uc_) {
 void thr_svc_enter(uint64_t *regs, uint64_t pc) {
     thr_t *t = pthread_getspecific(g_keythr); if (!t) return;
     t->svc_pc = pc; t->svc_x18 = (uint64_t)(uintptr_t)pthread_getspecific(g_key18); atomic_store(&t->svc_regs, regs); atomic_fetch_or(&t->svc_state, 1);
+    // Suspended to the home menu: the guest does not run (Horizon suspends the whole process). A thread that reaches an SVC meanwhile parks here, inside the
+    // gate before the call runs, until resume; threads that never SVC keep running at utility QoS (they are the ones still doing work). No g_lock is held here.
+    if (atomic_load_explicit(&g_qos_suspend, memory_order_relaxed)) {
+        pthread_mutex_lock(&g_park_mu);
+        while (atomic_load_explicit(&g_qos_suspend, memory_order_relaxed)) pthread_cond_wait(&g_park_cv, &g_park_mu);
+        pthread_mutex_unlock(&g_park_mu);
+    }
     if (atomic_load_explicit(&t->qos_pending, memory_order_relaxed) && atomic_exchange(&t->qos_pending, 0)) {
         g_lock(); qos_apply(t); g_unlock();
     }
